@@ -60,7 +60,7 @@ def update_last_sync_time(table_name, sync_time, lock):
                 json.dump(times, f, indent=4)
         except Exception as e: logging.error(f"Time save failed: {e}")
 
-def _load_data_merge(connection, table_name, p_keys, columns, rows):
+def _load_data_merge(connection, table_name, p_keys, columns, rows, auto_commit=True):
     if not rows: return 0, 0
     num_errors = 0
     
@@ -103,7 +103,12 @@ def _load_data_merge(connection, table_name, p_keys, columns, rows):
                 quoted_table = get_quoted_table(table_name)
                 merge_sql = f"MERGE INTO {quoted_table} T USING (SELECT {using_vals} FROM DUAL) S ON ({on_cond}) {update_clause} WHEN NOT MATCHED THEN INSERT ({cols_str}) VALUES ({vals_str})"
 
-                input_sizes = [cx_Oracle.TIMESTAMP if isinstance(val, datetime) else None for val in rows[0]]
+                input_sizes = [
+                    cx_Oracle.TIMESTAMP
+                    if any(isinstance(r[i], datetime) for r in rows)
+                    else None
+                    for i in range(len(columns))
+                ]
                 cursor.setinputsizes(*input_sizes)
 
                 try:
@@ -116,11 +121,13 @@ def _load_data_merge(connection, table_name, p_keys, columns, rows):
                             num_errors += 1
                             logging.error(f"[{table_name}] Merge Error: {e}")
             
-            if num_errors < len(rows): connection.commit()
+            if auto_commit and num_errors < len(rows):
+                connection.commit()
             return len(rows) - num_errors, num_errors
         except Exception as e:
             logging.error(f"[{table_name}] Fatal Merge Error: {e}", exc_info=True)
-            connection.rollback()
+            if auto_commit:
+                connection.rollback()
             raise
     else:
         # INSERT Mode
@@ -136,21 +143,28 @@ def _load_data_merge(connection, table_name, p_keys, columns, rows):
                         num_errors += 1
                         logging.warning(f"[{table_name}] Batch Insert Error: {error.message}")
                 except cx_Oracle.Error as e:
-                    connection.rollback()
+                    if auto_commit:
+                        connection.rollback()
                     for row in rows:
-                        try: cursor.execute(sql, row)
-                        except: num_errors += 1
-            if num_errors < len(rows): connection.commit()
-            return len(rows) - num_errors, 0
+                        try:
+                            cursor.execute(sql, row)
+                        except Exception as row_err:
+                            num_errors += 1
+                            logging.error(f"[{table_name}] Insert Error: {row_err}")
+            if auto_commit and num_errors < len(rows):
+                connection.commit()
+            return len(rows) - num_errors, num_errors
         except Exception as e:
             logging.error(f"[{table_name}] Fatal Insert Error: {e}", exc_info=True)
-            connection.rollback()
+            if auto_commit:
+                connection.rollback()
             raise
 
 def migrate(table_name, p_keys, date_column_name, fetchsize, start_date, end_date, source_conn, target_conn, update_callback=None, hint_index_column=None, index_scan_gap_minutes=0, hint=None):
     logging.info(f"[{table_name}] Migration start: {start_date} -> {end_date}")
     total_rows = 0
     total_err = 0
+    max_data_ts = None
     
     # 1. 대상 컬럼 확인
     target_cols = get_table_columns(target_conn, table_name)
@@ -167,7 +181,7 @@ def migrate(table_name, p_keys, date_column_name, fetchsize, start_date, end_dat
         current_slice_end = min(current_start + slice_delta, end_date)
         logging.info(f"[{table_name}] Processing Slice: {current_start} ~ {current_slice_end}")
 
-        # [PK가 없는 경우] 중복 방지를 위한 'Delete-then-Insert' 전략 적용
+        # [PK가 없는 경우] 중복 방지를 위한 'Delete-then-Insert' 전략 적용 (슬라이스 단위 단일 트랜잭션)
         if not p_keys:
             try:
                 quoted_table = get_quoted_table(table_name)
@@ -176,9 +190,8 @@ def migrate(table_name, p_keys, date_column_name, fetchsize, start_date, end_dat
                 with target_conn.cursor() as t_cur:
                     t_cur.execute(del_sql, [current_start, current_slice_end])
                     deleted_rows = t_cur.rowcount
-                target_conn.commit()
                 if deleted_rows > 0:
-                    logging.info(f"[{table_name}] PK 없음: 중복 방지를 위해 기존 구간 데이터 삭제됨 ({deleted_rows}건)")
+                    logging.info(f"[{table_name}] PK 없음: 중복 방지를 위해 기존 구간 데이터 삭제 예약 ({deleted_rows}건)")
             except Exception as e:
                 logging.error(f"[{table_name}] 구간 삭제 실패 (INSERT 모드 중단): {e}")
                 target_conn.rollback()
@@ -214,6 +227,8 @@ def migrate(table_name, p_keys, date_column_name, fetchsize, start_date, end_dat
 
                 # 자율 주행 청킹 (Adaptive Chunking) 초기화
                 current_fetchsize = fetchsize
+                slice_errors = 0
+                use_auto_commit = bool(p_keys)
                 
                 while True:
                     t_chunk_start = time.monotonic()
@@ -223,12 +238,15 @@ def migrate(table_name, p_keys, date_column_name, fetchsize, start_date, end_dat
                     if not rows: break
                     
                     chunk_max_ts = max(r[date_idx] for r in rows)
+                    if max_data_ts is None or chunk_max_ts > max_data_ts:
+                        max_data_ts = chunk_max_ts
                     
-                    suc, err = _load_data_merge(target_conn, table_name, p_keys, cols, rows)
+                    suc, err = _load_data_merge(target_conn, table_name, p_keys, cols, rows, auto_commit=use_auto_commit)
                     t_chunk_end = time.monotonic()
                     
                     total_rows += suc
                     total_err += err
+                    slice_errors += err
                     
                     # 처리 속도 계산 및 fetchsize 자율 조정
                     duration = max(t_chunk_end - t_chunk_start, 0.1)
@@ -251,12 +269,24 @@ def migrate(table_name, p_keys, date_column_name, fetchsize, start_date, end_dat
                             "processed": total_rows
                         })
 
+                if not p_keys:
+                    if slice_errors == 0:
+                        target_conn.commit()
+                    else:
+                        logging.warning(f"[{table_name}] 슬라이스 적재 오류({slice_errors}건)로 인해 DELETE+INSERT 트랜잭션을 롤백합니다.")
+                        target_conn.rollback()
+
             except Exception as e:
                 logging.error(f"[{table_name}] Slice Failed ({current_start}): {e}")
+                if not p_keys:
+                    try:
+                        target_conn.rollback()
+                    except Exception:
+                        pass
                 # 슬라이스 하나 실패해도 다음으로 넘어갈지 여부는 정책에 따라 다름. 여기서는 중단.
                 raise
 
         # 다음 슬라이스로 이동
         current_start = current_slice_end
 
-    return {"processed": total_rows, "errors": total_err, "max_ts": end_date}
+    return {"processed": total_rows, "errors": total_err, "max_ts": max_data_ts if max_data_ts is not None else end_date}

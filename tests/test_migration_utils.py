@@ -25,6 +25,11 @@ class FakeTargetCursor:
     def __init__(self, batch_error_count=0):
         self._batch_error_count = batch_error_count
         self._batch_errors = []
+        self.rowcount = 0
+
+    def execute(self, sql, params=None):
+        if sql.strip().upper().startswith("DELETE"):
+            self.rowcount = 1
 
     def executemany(self, sql, rows, batcherrors=False):
         if batcherrors and self._batch_error_count > 0:
@@ -47,15 +52,17 @@ class FakeTargetConn:
 
     def __init__(self, batch_error_count=0):
         self._batch_error_count = batch_error_count
+        self.commits = 0
+        self.rollbacks = 0
 
     def cursor(self):
         return FakeTargetCursor(batch_error_count=self._batch_error_count)
 
     def commit(self):
-        pass
+        self.commits += 1
 
     def rollback(self):
-        pass
+        self.rollbacks += 1
 
 
 class FakeSourceCursor:
@@ -127,35 +134,67 @@ class MigrationUtilsTests(unittest.TestCase):
 
         mu._load_data_merge = _fake_loader
 
-        start = datetime(2026, 2, 1, 0, 0, 0)
-        end = datetime(2026, 2, 1, 2, 0, 0)
-        rows = [
-            (1, datetime(2026, 2, 1, 0, 30, 0)),
-            (2, datetime(2026, 2, 1, 1, 30, 0)),
-        ]
-        columns = ["ID", "EVENT_TIME"]
-        source_conn = FakeSourceConn(rows, columns)
-        target_conn = object()
+        try:
+            start = datetime(2026, 2, 1, 0, 0, 0)
+            end = datetime(2026, 2, 1, 2, 0, 0)
+            rows = [
+                (1, datetime(2026, 2, 1, 0, 30, 0)),
+                (2, datetime(2026, 2, 1, 1, 30, 0)),
+            ]
+            columns = ["ID", "EVENT_TIME"]
+            source_conn = FakeSourceConn(rows, columns)
+            target_conn = object()
 
-        # Act
-        result = mu.migrate(
-            table_name="TB",
-            p_keys=["ID"],
-            date_column_name="EVENT_TIME",
-            fetchsize=100,
-            start_date=start,
-            end_date=end,
-            source_conn=source_conn,
-            target_conn=target_conn,
-        )
+            # Act
+            result = mu.migrate(
+                table_name="TB",
+                p_keys=["ID"],
+                date_column_name="EVENT_TIME",
+                fetchsize=100,
+                start_date=start,
+                end_date=end,
+                source_conn=source_conn,
+                target_conn=target_conn,
+            )
 
-        # Assert: expect max_ts to be the max timestamp from rows, not end_date
-        self.assertEqual(result["max_ts"], datetime(2026, 2, 1, 1, 30, 0))
+            # Assert: expect max_ts to be the max timestamp from rows, not end_date
+            self.assertEqual(result["max_ts"], datetime(2026, 2, 1, 1, 30, 0))
+        finally:
+            # Cleanup
+            mu.cx_Oracle = old_cx
+            mu.get_table_columns = old_get_table_columns
+            mu._load_data_merge = old_loader
 
-        # Cleanup
-        mu.cx_Oracle = old_cx
-        mu.get_table_columns = old_get_table_columns
-        mu._load_data_merge = old_loader
+    def test_delete_then_insert_rolls_back_on_insert_error(self):
+        old_cx = mu.cx_Oracle
+        old_get_table_columns = mu.get_table_columns
+        mu.cx_Oracle = DummyCxOracle
+        mu.get_table_columns = lambda *_: []
+
+        try:
+            start = datetime(2026, 2, 1, 0, 0, 0)
+            end = datetime(2026, 2, 1, 0, 30, 0)
+            rows = [(1, datetime(2026, 2, 1, 0, 10, 0))]
+            source_conn = FakeSourceConn(rows, ["ID", "EVENT_TIME"])
+            target_conn = FakeTargetConn(batch_error_count=1)
+
+            result = mu.migrate(
+                table_name="TB_NO_PK",
+                p_keys=[],
+                date_column_name="EVENT_TIME",
+                fetchsize=100,
+                start_date=start,
+                end_date=end,
+                source_conn=source_conn,
+                target_conn=target_conn,
+            )
+
+            self.assertEqual(result["errors"], 1)
+            self.assertEqual(target_conn.commits, 0)
+            self.assertEqual(target_conn.rollbacks, 1)
+        finally:
+            mu.cx_Oracle = old_cx
+            mu.get_table_columns = old_get_table_columns
 
 
 if __name__ == "__main__":

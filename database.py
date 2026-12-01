@@ -85,12 +85,17 @@ def _get_db_user(connection):
         logging.warning(f"DB 사용자명 조회 실패: {e}")
     return None
 
+def _parse_owner_and_table(connection, table_name):
+    """테이블명에서 스키마(owner)와 순수 테이블명을 대문자로 분리합니다."""
+    if "." in table_name:
+        parts = table_name.split(".", 1)
+        return parts[0].strip().upper(), parts[1].strip().upper()
+    return _get_db_user(connection), table_name.strip().upper()
+
 def get_upsert_keys(connection, table_name):
     """지능형 PK 탐지 로직"""
-    owner = _get_db_user(connection)
+    owner, table_name_upper = _parse_owner_and_table(connection, table_name)
     if not owner: return []
-
-    table_name_upper = table_name.upper()
 
     query = """
     SELECT cols.column_name, cons.constraint_type
@@ -119,12 +124,13 @@ def get_upsert_keys(connection, table_name):
             candidates = [r[0] for r in cursor.fetchall() if any(kw in r[0].upper() for kw in candidate_keywords)]
             
             for col in candidates:
-                prof_query = f'SELECT 1 FROM (SELECT "{col}" FROM "{table_name}" GROUP BY "{col}" HAVING COUNT(*) > 1) WHERE ROWNUM = 1'
+                prof_query = f'SELECT 1 FROM (SELECT "{col}" FROM "{owner}"."{table_name_upper}" GROUP BY "{col}" HAVING COUNT(*) > 1) WHERE ROWNUM = 1'
                 try:
                     cursor.execute(prof_query)
                     if cursor.fetchone() is None:
                         return [col]
-                except: continue
+                except Exception:
+                    continue
         return []
     except Exception as e:
         logging.error(f"[{table_name}] PK 탐색 중 오류: {e}")
@@ -132,8 +138,7 @@ def get_upsert_keys(connection, table_name):
 
 def get_table_columns(connection, table_name):
     """컬럼 정보 조회"""
-    table_name_upper = table_name.upper()
-    owner = _get_db_user(connection)
+    owner, table_name_upper = _parse_owner_and_table(connection, table_name)
     if owner:
         query = """
         SELECT column_name, data_type, data_length

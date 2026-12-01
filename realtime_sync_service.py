@@ -19,23 +19,35 @@ from config import (
     DASHBOARD_FILE,
 )
 
+# 스크립트의 절대 경로를 기준으로 파일 경로 설정
+SCRIPT_DIR = os.path.abspath(os.path.dirname(__file__))
+DASHBOARD_ABS_PATH = os.path.join(SCRIPT_DIR, DASHBOARD_FILE)
+
 # --- 서비스 전역 설정 파일 --- #
-SERVICE_CONFIG_FILE = 'service_config.json'
+SERVICE_CONFIG_FILE = os.path.join(SCRIPT_DIR, 'service_config.json')
 
 def load_service_config():
     if os.path.exists(SERVICE_CONFIG_FILE):
         try:
-            with open(SERVICE_CONFIG_FILE, 'r') as f:
+            with open(SERVICE_CONFIG_FILE, 'r', encoding='utf-8') as f:
                 return json.load(f)
-        except: pass
+        except Exception as e:
+            logging.warning(f"Failed to load service config: {e}")
     return {"service_running": False, "sync_interval": 30}
 
 def save_service_config(config):
+    temp_path = SERVICE_CONFIG_FILE + ".tmp"
     try:
-        with open(SERVICE_CONFIG_FILE, 'w') as f:
+        with open(temp_path, 'w', encoding='utf-8') as f:
             json.dump(config, f, indent=4)
+        os.replace(temp_path, SERVICE_CONFIG_FILE)
     except Exception as e:
         logging.error(f"Failed to save service config: {e}")
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 # 초기값 로드
 _s_config = load_service_config()
@@ -48,7 +60,6 @@ from migration_utils import migrate, get_last_sync_time, update_last_sync_time
 from dashboard_generator import generate_html_dashboard
 
 # --- 서비스 설정 --- #
-SYNC_INTERVAL_SECONDS = 30
 MAX_WORKERS = 10
 FETCH_SIZE = 10000
 MAX_CONSECUTIVE_FAILURES = 3  # 연속 실패 허용 횟수
@@ -56,10 +67,6 @@ SAFETY_MARGIN_SECONDS = 60  # 안전 마진 (1분) - 커밋 지연으로 인한 
 SKIP_SOURCE_VALIDATION = True  # 소스 DB 설정 검증 과정을 건너뛸지 여부
 
 # -------------------- #
-
-# 스크립트의 절대 경로를 기준으로 파일 경로 설정
-SCRIPT_DIR = os.path.abspath(os.path.dirname(__file__))
-DASHBOARD_ABS_PATH = os.path.join(SCRIPT_DIR, DASHBOARD_FILE)
 
 
 def setup_logging():

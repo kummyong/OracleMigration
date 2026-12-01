@@ -8,8 +8,12 @@ from unittest.mock import MagicMock
 class SqlGenerationTest(unittest.TestCase):
     def setUp(self):
         # cx_Oracle 모킹
+        self._old_cx = mu.cx_Oracle
         self.mock_cx = MagicMock()
         mu.cx_Oracle = self.mock_cx
+
+    def tearDown(self):
+        mu.cx_Oracle = self._old_cx
         
     def test_merge_sql_with_where_clause(self):
         """MERGE 문에 Redo Log 최적화를 위한 WHERE 절이 포함되는지 확인"""

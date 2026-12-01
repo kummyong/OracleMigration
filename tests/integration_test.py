@@ -1,13 +1,16 @@
 import unittest
 import sys
 try:
-    import cx_Oracle
+    import oracledb as cx_Oracle
 except ImportError:
-    cx_Oracle = None
+    try:
+        import cx_Oracle
+    except ImportError:
+        cx_Oracle = None
 import os
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # 프로젝트 루트 경로 추가
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -81,8 +84,11 @@ class IntegrationTest(unittest.TestCase):
 
         # 대량 테이블 중 하나 선택
         table_name = "TB_SENSOR_001"
-        last_sync = datetime(2000, 1, 1)
-        sync_start_time = datetime.now()
+        with self.source_conn.cursor() as cur:
+            cur.execute(f"SELECT MIN(EVENT_TIME), MAX(EVENT_TIME) FROM {table_name}")
+            min_ts, max_ts = cur.fetchone()
+        last_sync = (min_ts - timedelta(hours=1)) if min_ts else datetime(2000, 1, 1)
+        sync_start_time = (max_ts + timedelta(hours=1)) if max_ts else datetime.now()
 
         print(f"\nMigrating {table_name} with Adaptive Chunking...")
         # 초기 fetchsize 5000으로 시작
@@ -100,6 +106,52 @@ class IntegrationTest(unittest.TestCase):
         print(f"Migration Result: {result}")
         self.assertEqual(result["errors"], 0)
         self.assertGreaterEqual(result["processed"], 100000)
+
+    def test_3_pkless_delete_then_insert_atomic(self):
+        """PK 없는 테이블(TB_LOG)의 Delete-then-Insert 동기화 검증"""
+        from migration_utils import migrate
+
+        now = datetime.now().replace(microsecond=0)
+        t1 = now - timedelta(minutes=10)
+        t2 = now - timedelta(minutes=5)
+
+        with self.source_conn.cursor() as s_cur, self.target_conn.cursor() as t_cur:
+            s_cur.execute("DELETE FROM TB_LOG")
+            t_cur.execute("DELETE FROM TB_LOG")
+            s_cur.execute(
+                "INSERT INTO TB_LOG (LOG_ID, MSG, LOG_DT) VALUES (:1, :2, :3)",
+                ["L1", "fresh_msg_1", t1],
+            )
+            s_cur.execute(
+                "INSERT INTO TB_LOG (LOG_ID, MSG, LOG_DT) VALUES (:1, :2, :3)",
+                ["L2", "fresh_msg_2", t2],
+            )
+            # Target에 동일 구간의 기존 중복/구버전 데이터 삽입
+            t_cur.execute(
+                "INSERT INTO TB_LOG (LOG_ID, MSG, LOG_DT) VALUES (:1, :2, :3)",
+                ["L1", "stale_msg", t1],
+            )
+            self.source_conn.commit()
+            self.target_conn.commit()
+
+        result = migrate(
+            "TB_LOG",
+            [],
+            "LOG_DT",
+            100,
+            now - timedelta(minutes=20),
+            now,
+            self.source_conn,
+            self.target_conn,
+        )
+
+        self.assertEqual(result["errors"], 0)
+        self.assertEqual(result["processed"], 2)
+
+        with self.target_conn.cursor() as t_cur:
+            t_cur.execute("SELECT LOG_ID, MSG FROM TB_LOG ORDER BY LOG_ID")
+            rows = t_cur.fetchall()
+        self.assertEqual(rows, [("L1", "fresh_msg_1"), ("L2", "fresh_msg_2")])
 
 
 if __name__ == "__main__":
