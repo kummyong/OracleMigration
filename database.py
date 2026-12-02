@@ -1,7 +1,10 @@
 import logging
 import os
+import re
 from datetime import datetime
 from config import SOURCE_DB_CONFIG, TARGET_DB_CONFIG, LAST_SYNC_TIME_FILE
+
+_SAFE_IDENT_RE = re.compile(r'^[A-Za-z0-9_$#]+$')
 
 try:
     import oracledb
@@ -70,6 +73,35 @@ def get_session_pool(config, min_conn=1, max_conn=10):
         logging.error(f"세션 풀 생성 중 오류 발생: {e}")
         raise
 
+def get_db_current_time(pool_or_conn=None):
+    """Oracle DB 서버의 현재 시각(naive TIMESTAMP)을 조회합니다. 실패 시 로컬 시각으로 폴백합니다."""
+    if pool_or_conn is None:
+        return datetime.now()
+
+    conn = None
+    acquired_from_pool = False
+    try:
+        if hasattr(pool_or_conn, "acquire"):
+            conn = pool_or_conn.acquire()
+            acquired_from_pool = True
+        else:
+            conn = pool_or_conn
+
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT CAST(SYSTIMESTAMP AS TIMESTAMP) FROM DUAL")
+            row = cursor.fetchone()
+            if row and isinstance(row[0], datetime):
+                return row[0].replace(tzinfo=None)
+    except Exception as e:
+        logging.warning(f"DB 서버 시각 조회 실패 (로컬 시각으로 대체): {e}")
+    finally:
+        if acquired_from_pool and conn is not None:
+            try:
+                pool_or_conn.release(conn)
+            except Exception:
+                pass
+    return datetime.now()
+
 def _get_db_user(connection):
     """안전하게 DB 사용자명을 가져옵니다. (connection.username이 None인 경우 대비)"""
     try:
@@ -124,6 +156,8 @@ def get_upsert_keys(connection, table_name):
             candidates = [r[0] for r in cursor.fetchall() if any(kw in r[0].upper() for kw in candidate_keywords)]
             
             for col in candidates:
+                if not (_SAFE_IDENT_RE.match(col) and _SAFE_IDENT_RE.match(owner) and _SAFE_IDENT_RE.match(table_name_upper)):
+                    continue
                 prof_query = f'SELECT 1 FROM (SELECT "{col}" FROM "{owner}"."{table_name_upper}" GROUP BY "{col}" HAVING COUNT(*) > 1) WHERE ROWNUM = 1'
                 try:
                     cursor.execute(prof_query)

@@ -65,5 +65,28 @@ class SqlGenerationTest(unittest.TestCase):
         expected_pattern = '(T."COL1" IS NULL AND S.V_1 IS NOT NULL) OR (T."COL1" IS NOT NULL AND S.V_1 IS NULL) OR (T."COL1" != S.V_1)'
         self.assertIn(expected_pattern, sql)
 
+    def test_merge_sql_lob_columns_use_dbms_lob_compare(self):
+        """CLOB/BLOB 컬럼은 != 대신 DBMS_LOB.COMPARE를 사용하는지 확인"""
+        conn = MagicMock()
+        conn.username = "TEST_USER"
+        cursor = conn.cursor.return_value.__enter__.return_value
+
+        columns = ["ID", "CONTENT", "TITLE"]
+        col_types = {"ID": "VARCHAR2", "CONTENT": "CLOB", "TITLE": "VARCHAR2"}
+        mu._load_data_merge(conn, "TB_DOC", ["ID"], columns, [(1, "long text", "doc1")], column_types=col_types)
+
+        sql = cursor.executemany.call_args[0][0]
+        self.assertIn('DBMS_LOB.COMPARE(T."CONTENT", S.V_1) != 0', sql)
+        self.assertNotIn('T."CONTENT" != S.V_1', sql)
+        self.assertIn('T."TITLE" != S.V_2', sql)
+
+    def test_sql_identifier_and_hint_sanitization(self):
+        """비정상 SQL 식별자 및 주석 탈출 힌트가 차단되는지 확인"""
+        with self.assertRaises(ValueError):
+            mu.validate_sql_identifier('TB_USER"; DROP TABLE X--')
+        with self.assertRaises(ValueError):
+            mu.sanitize_sql_hint('INDEX(TB IDX) */ UNION SELECT 1 FROM DUAL /*')
+        self.assertEqual(mu.sanitize_sql_hint('/*+ INDEX(TB IDX) */'), 'INDEX(TB IDX)')
+
 if __name__ == "__main__":
     unittest.main()

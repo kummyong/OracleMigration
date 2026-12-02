@@ -196,6 +196,109 @@ class MigrationUtilsTests(unittest.TestCase):
             mu.cx_Oracle = old_cx
             mu.get_table_columns = old_get_table_columns
 
+    def test_empty_slice_jump_skips_30_days_in_one_probe(self):
+        """P1-1: 넓은 빈 구간에서 MIN/MAX 사전 탐색이 수백 번의 슬라이스 루프를 생략하는지 검증"""
+        old_cx = mu.cx_Oracle
+        old_get_table_columns = mu.get_table_columns
+        mu.cx_Oracle = DummyCxOracle
+        mu.get_table_columns = lambda *_: []
+
+        execute_calls = []
+
+        class ProbeSourceCursor(FakeSourceCursor):
+            def execute(self, query, params):
+                execute_calls.append(query)
+                super().execute(query, params)
+
+            def fetchone(self):
+                # MIN/MAX 결과가 모두 None (데이터 없음)
+                return (None, None)
+
+        class ProbeSourceConn:
+            def cursor(self):
+                return ProbeSourceCursor([], ["ID", "EVENT_TIME"])
+
+        try:
+            start = datetime(2026, 1, 1, 0, 0, 0)
+            end = datetime(2026, 2, 1, 0, 0, 0)  # 31일 (744개 슬라이스 구간)
+            result = mu.migrate(
+                table_name="TB_IDLE",
+                p_keys=["ID"],
+                date_column_name="EVENT_TIME",
+                fetchsize=100,
+                start_date=start,
+                end_date=end,
+                source_conn=ProbeSourceConn(),
+                target_conn=FakeTargetConn(),
+            )
+            self.assertEqual(result, {"processed": 0, "errors": 0, "max_ts": end})
+            # 744회 슬라이스 쿼리 대신 단 1회의 MIN/MAX 프로브만 실행되어야 함
+            self.assertEqual(len(execute_calls), 1)
+            self.assertIn('MIN("EVENT_TIME")', execute_calls[0])
+        finally:
+            mu.cx_Oracle = old_cx
+            mu.get_table_columns = old_get_table_columns
+
+    def test_source_target_column_intersection(self):
+        """P1-5: Source와 Target 컬럼 구성이 다를 때 공통 컬럼(교집합)만 SELECT하는지 검증"""
+        old_cx = mu.cx_Oracle
+        old_get_table_columns = mu.get_table_columns
+        old_loader = mu._load_data_merge
+        mu.cx_Oracle = None
+
+        source_conn = FakeSourceConn([(1, "Alice", datetime(2026, 2, 1, 0, 10, 0))], ["ID", "NAME", "UPD_DT"])
+        target_conn = object()
+
+        def fake_get_cols(conn, _tbl):
+            if conn is source_conn:
+                return [("ID", "NUMBER", 22), ("NAME", "VARCHAR2", 50), ("SRC_ONLY", "VARCHAR2", 10), ("UPD_DT", "TIMESTAMP", 11)]
+            return [("ID", "NUMBER", 22), ("NAME", "VARCHAR2", 50), ("TGT_ONLY", "VARCHAR2", 10), ("UPD_DT", "TIMESTAMP", 11)]
+
+        executed_queries = []
+        orig_cursor = source_conn.cursor
+
+        class CapturingSourceConn:
+            def cursor(self):
+                cur = orig_cursor()
+                orig_exec = cur.execute
+
+                def wrapped_exec(q, p):
+                    executed_queries.append(q)
+                    return orig_exec(q, p)
+
+                cur.execute = wrapped_exec
+                return cur
+
+        capturing_source = CapturingSourceConn()
+
+        def fake_get_cols_wrapped(conn, tbl):
+            if conn is capturing_source:
+                return fake_get_cols(source_conn, tbl)
+            return fake_get_cols(target_conn, tbl)
+
+        mu.get_table_columns = fake_get_cols_wrapped
+        mu._load_data_merge = lambda *_a, **_kw: (1, 0)
+
+        try:
+            mu.migrate(
+                table_name="TB_DIFF",
+                p_keys=["ID"],
+                date_column_name="UPD_DT",
+                fetchsize=100,
+                start_date=datetime(2026, 2, 1, 0, 0, 0),
+                end_date=datetime(2026, 2, 1, 0, 30, 0),
+                source_conn=capturing_source,
+                target_conn=target_conn,
+            )
+            self.assertEqual(len(executed_queries), 1)
+            self.assertIn('"ID", "NAME", "UPD_DT"', executed_queries[0])
+            self.assertNotIn("SRC_ONLY", executed_queries[0])
+            self.assertNotIn("TGT_ONLY", executed_queries[0])
+        finally:
+            mu.cx_Oracle = old_cx
+            mu.get_table_columns = old_get_table_columns
+            mu._load_data_merge = old_loader
+
 
 if __name__ == "__main__":
     unittest.main()

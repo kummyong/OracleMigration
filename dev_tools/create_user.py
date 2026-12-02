@@ -1,15 +1,21 @@
+import os
+import sys
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
 try:
     import oracledb as cx_Oracle
 except ImportError:
     import cx_Oracle
-import sys
+
 from config import SOURCE_DB_CONFIG, TARGET_DB_CONFIG
 
 def create_db_tester(config, label):
     print(f"Creating DB_TESTER on {label} (using SYSTEM)...")
     try:
-        # SYSTEM 계정으로 접속
-        conn = cx_Oracle.connect(user="SYSTEM", password="oracle", dsn=config['dsn'])
+        sys_user = os.getenv("ORACLE_SYSTEM_USER", "SYSTEM")
+        sys_pw = os.getenv("ORACLE_SYSTEM_PASSWORD", "oracle")
+        conn = cx_Oracle.connect(user=sys_user, password=sys_pw, dsn=config['dsn'])
         cursor = conn.cursor()
         
         # 유저 생성 및 권한 부여

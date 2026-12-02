@@ -6,6 +6,7 @@ import time
 import sys
 from config import SOURCE_DB_CONFIG, TABLES_CONFIG_FILE
 from database import get_db_connection, get_upsert_keys, cx_Oracle
+from migration_utils import atomic_write_json
 
 # 로깅 설정
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -83,15 +84,17 @@ def find_optimal_index(cursor, owner, table_name, date_col):
             indexes[idx_name] = []
         indexes[idx_name].append(col_name)
 
+    pure_table = table_name.split(".")[-1].strip()
+
     # 1순위: 날짜 컬럼이 인덱스의 첫 번째 컬럼인 경우 (가장 효율적)
     for idx_name, cols in indexes.items():
         if cols[0] == date_col:
-            return f"INDEX({table_name} {idx_name})"
+            return f"INDEX({pure_table} {idx_name})"
 
     # 2순위: 날짜 컬럼이 인덱스에 포함되어 있는 경우 (차선)
     for idx_name, cols in indexes.items():
         if date_col in cols:
-            return f"INDEX({table_name} {idx_name})"
+            return f"INDEX({pure_table} {idx_name})"
             
     return None
 
@@ -161,8 +164,7 @@ def main():
         # 3. 결과 저장
         final_list.sort(key=lambda x: x['table_name'])
 
-        with open(TABLES_CONFIG_FILE, 'w', encoding='utf-8-sig') as f:
-            json.dump(final_list, f, indent=4, ensure_ascii=False)
+        atomic_write_json(TABLES_CONFIG_FILE, final_list, encoding='utf-8', indent=4, ensure_ascii=False)
 
         logging.info("=" * 50)
         logging.info(f"설정 파일 갱신 완료: {TABLES_CONFIG_FILE}")

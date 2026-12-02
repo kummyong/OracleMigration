@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from datetime import datetime, timedelta
@@ -270,6 +271,7 @@ class LocalE2ETests(unittest.TestCase):
         self.service_cfg_path = os.path.join(self.temp_dir.name, "service_config.json")
         self.last_sync_path = os.path.join(self.temp_dir.name, "last_sync.json")
         self.dashboard_path = os.path.join(self.temp_dir.name, "dashboard.html")
+        self.skipped_ranges_path = os.path.join(self.temp_dir.name, "logs", "skipped_ranges.jsonl")
 
         # Save original globals
         self._orig = {
@@ -279,6 +281,7 @@ class LocalE2ETests(unittest.TestCase):
             "rss_tables_file": rss.TABLES_CONFIG_FILE,
             "rss_service_file": rss.SERVICE_CONFIG_FILE,
             "rss_dashboard_file": rss.DASHBOARD_ABS_PATH,
+            "rss_skipped_file": rss.SKIPPED_RANGES_FILE,
             "rss_running": rss.SERVICE_RUNNING,
             "rss_interval": rss.SYNC_INTERVAL_SECONDS,
             "rss_status": copy.deepcopy(rss.cycle_status),
@@ -290,6 +293,7 @@ class LocalE2ETests(unittest.TestCase):
         rss.TABLES_CONFIG_FILE = self.tables_cfg_path
         rss.SERVICE_CONFIG_FILE = self.service_cfg_path
         rss.DASHBOARD_ABS_PATH = self.dashboard_path
+        rss.SKIPPED_RANGES_FILE = self.skipped_ranges_path
         rss.SERVICE_RUNNING = True
         rss.SYNC_INTERVAL_SECONDS = 30
 
@@ -305,6 +309,7 @@ class LocalE2ETests(unittest.TestCase):
         rss.TABLES_CONFIG_FILE = self._orig["rss_tables_file"]
         rss.SERVICE_CONFIG_FILE = self._orig["rss_service_file"]
         rss.DASHBOARD_ABS_PATH = self._orig["rss_dashboard_file"]
+        rss.SKIPPED_RANGES_FILE = self._orig["rss_skipped_file"]
         rss.SERVICE_RUNNING = self._orig["rss_running"]
         rss.SYNC_INTERVAL_SECONDS = self._orig["rss_interval"]
         with rss.cycle_status_lock:
@@ -431,6 +436,61 @@ class LocalE2ETests(unittest.TestCase):
             sync_times = json.load(f)
         self.assertEqual(sync_times["TB_FAIL"], cycle_end_3.isoformat())
 
+        # Verify Dead-Letter skipped_ranges.jsonl recorded TB_FAIL
+        self.assertTrue(os.path.exists(self.skipped_ranges_path))
+        with open(self.skipped_ranges_path, "r", encoding="utf-8") as f:
+            dead_letter = json.loads(f.readline())
+        self.assertEqual(dead_letter["table_name"], "TB_FAIL")
+        self.assertEqual(dead_letter["skipped_to"], cycle_end_3.isoformat())
+
+        # Verify P0-2: Idle table with row at t2 (within safety margin on next cycle) advances last_sync to cycle_end
+        idle_cycle_end = t2 + timedelta(seconds=30)
+        mu.update_last_sync_time("TB_USERS", t2, rss.file_update_lock)
+        rss.sync_single_table(table_configs[0], idle_cycle_end, self.source_pool, self.target_pool)
+        with open(self.last_sync_path, "r", encoding="utf-8") as f:
+            sync_times = json.load(f)
+        self.assertEqual(sync_times["TB_USERS"], idle_cycle_end.isoformat())
+
+    def test_e2e_mid_slice_dpy_disconnect_does_not_lose_remaining_chunks(self):
+        """P0-1 & P0-4: 슬라이스 중간 청크 후 DPY-4011 연결 끊김 시 재시도에서 나머지 청크가 유실되지 않는지 검증"""
+        now = datetime.now().replace(microsecond=0)
+        base_t = now - timedelta(minutes=20)
+        rows = [
+            {"ID": i, "NAME": f"U_{i}", "UPD_DT": base_t + timedelta(seconds=i)}
+            for i in range(1, 6)
+        ]
+        self.source_store.create_table("TB_CHUNK", ["ID", "NAME", "UPD_DT"], pks=["ID"], rows=rows)
+        self.target_store.create_table("TB_CHUNK", ["ID", "NAME", "UPD_DT"], pks=["ID"], rows=[])
+
+        cfg = {"table_name": "TB_CHUNK", "enabled": True, "primary_keys": ["ID"], "date_column": "UPD_DT"}
+        with rss.cycle_status_lock:
+            rss.cycle_status = {"tables": {"TB_CHUNK": {"status": "pending", "message": "대기", "enabled": True, "consecutive_failures": 0}}}
+
+        old_fetch = rss.FETCH_SIZE
+        old_sleep = time.sleep
+        orig_load = mu._load_data_merge
+        call_count = {"n": 0}
+
+        def flaky_load(*args, **kwargs):
+            call_count["n"] += 1
+            if call_count["n"] == 2:
+                # 1번째 청크(2건) 성공 후 2번째 청크에서 oracledb Thin 연결 끊김(DPY-4011) 시뮬레이션
+                raise FakeOracleError("DPY-4011: the database or network closed the connection")
+            return orig_load(*args, **kwargs)
+
+        rss.FETCH_SIZE = 2
+        time.sleep = lambda *_: None
+        mu._load_data_merge = flaky_load
+        try:
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        finally:
+            rss.FETCH_SIZE = old_fetch
+            time.sleep = old_sleep
+            mu._load_data_merge = orig_load
+
+        target_ids = sorted(r["ID"] for r in self.target_store.get_rows("TB_CHUNK"))
+        self.assertEqual(target_ids, [1, 2, 3, 4, 5])
+
     def test_e2e_http_api_and_dashboard_persistence(self):
         table_configs = [
             {"table_name": "TB_USERS", "enabled": True, "primary_keys": ["ID"], "date_column": "UPD_DT"}
@@ -462,8 +522,9 @@ class LocalE2ETests(unittest.TestCase):
             html = resp.read().decode("utf-8")
             self.assertIn("TB_USERS", html)
 
-        # 2. Toggle table stop -> check JSON persistence and HTML update
-        with urllib.request.urlopen(f"{base_url}/api/toggle?table=TB_USERS&action=stop") as resp:
+        # 2. Toggle table stop via POST -> check JSON persistence and HTML XSS escaping
+        req = urllib.request.Request(f"{base_url}/api/toggle?table=TB_USERS&action=stop", method="POST")
+        with urllib.request.urlopen(req) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(res["success"])
 
@@ -473,8 +534,9 @@ class LocalE2ETests(unittest.TestCase):
         with open(self.dashboard_path, "r", encoding="utf-8") as f:
             self.assertIn("중지됨", f.read())
 
-        # 3. Change sync interval -> check service_config.json persistence
-        with urllib.request.urlopen(f"{base_url}/api/set_interval?value=45") as resp:
+        # 3. Change sync interval via POST -> check service_config.json persistence
+        req = urllib.request.Request(f"{base_url}/api/set_interval?value=45", method="POST")
+        with urllib.request.urlopen(req) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(res["success"])
 

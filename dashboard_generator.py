@@ -1,7 +1,7 @@
 # dashboard_generator.py
+import html
 import logging
 import os
-from datetime import datetime
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -66,7 +66,7 @@ HTML_TEMPLATE = """
             </div>
             <div class="control-group" style="margin-left: auto;">
                 <strong>동기화 주기:</strong>
-                <input type="number" id="sync_interval_input" value="{refresh_interval}" min="5" max="3600"> 초
+                <input type="number" id="sync_interval_input" value="{refresh_interval}" min="5" max="86400"> 초
                 <button class="btn btn-apply" onclick="setIntervalVal()">적용</button>
             </div>
         </div>
@@ -77,7 +77,8 @@ HTML_TEMPLATE = """
             async function toggleTable(tableName, action) {{
                 if (!confirm(`테이블 ${{tableName}}을(를) ${{action === 'stop' ? '중지' : '재개'}}하시겠습니까?`)) return;
                 try {{
-                    const response = await fetch(`/api/toggle?table=${{tableName}}&action=${{action}}`);
+                    const url = `/api/toggle?table=${{encodeURIComponent(tableName)}}&action=${{encodeURIComponent(action)}}`;
+                    const response = await fetch(url, {{ method: 'POST' }});
                     const result = await response.json();
                     if (result.success) {{
                         location.reload();
@@ -93,10 +94,12 @@ HTML_TEMPLATE = """
                 const msg = action === 'start_all' ? '전체 서비스를 시작하시겠습니까?' : '전체 서비스를 중지하시겠습니까?';
                 if (!confirm(msg)) return;
                 try {{
-                    const response = await fetch(`/api/global?action=${{action}}`);
+                    const response = await fetch(`/api/global?action=${{encodeURIComponent(action)}}`, {{ method: 'POST' }});
                     const result = await response.json();
                     if (result.success) {{
                         location.reload();
+                    }} else {{
+                        alert('오류: ' + (result.message || '요청 처리 실패'));
                     }}
                 }} catch (e) {{
                     alert('서버와 통신 중 오류가 발생했습니다.');
@@ -104,17 +107,19 @@ HTML_TEMPLATE = """
             }}
 
             async function setIntervalVal() {{
-                const val = document.getElementById('sync_interval_input').value;
-                if (!val || val < 5) {{
-                    alert('주기는 최소 5초 이상이어야 합니다.');
+                const val = parseInt(document.getElementById('sync_interval_input').value, 10);
+                if (!val || val < 5 || val > 86400) {{
+                    alert('주기는 5초 이상 86400초 이하여야 합니다.');
                     return;
                 }}
                 try {{
-                    const response = await fetch(`/api/set_interval?value=${{val}}`);
+                    const response = await fetch(`/api/set_interval?value=${{encodeURIComponent(val)}}`, {{ method: 'POST' }});
                     const result = await response.json();
                     if (result.success) {{
                         alert('동기화 주기가 변경되었습니다.');
                         location.reload();
+                    }} else {{
+                        alert('오류: ' + (result.message || '주기 변경 실패'));
                     }}
                 }} catch (e) {{
                     alert('서버와 통신 중 오류가 발생했습니다.');
@@ -159,12 +164,13 @@ HTML_TEMPLATE = """
 </html>
 """
 
+
 def generate_html_dashboard(status_data, interval, output_path, is_running=False):
-    """주어진 상태 데이터로 HTML 대시보드 파일을 생성합니다."""
+    """주어진 상태 데이터로 HTML 대시보드 파일을 안전하게 생성합니다."""
 
     service_status_text = "서비스 실행 중" if is_running else "서비스 중지됨"
     service_status_class = "status-running" if is_running else "status-stopped"
-    
+
     updated_tables_count = status_data.get('updated_tables_count')
     cycle_duration = status_data.get('cycle_duration')
     duration_text = f"{cycle_duration:.2f}초" if cycle_duration is not None else "진행 중..."
@@ -175,16 +181,14 @@ def generate_html_dashboard(status_data, interval, output_path, is_running=False
         summary_section_html = f"""
         <div class="summary-box">
             <h2>최근 동기화 요약</h2>
-            <p><strong>{updated_tables_count} / {total_tables}</strong> 개 테이블에서 데이터 변경이 감지되어 동기화 시간이 업데이트 되었습니다.</p>
-            <p style="margin-top: 10px;"><strong>사이클 소요 시간:</strong> {duration_text}</p>
+            <p><strong>{int(updated_tables_count)} / {int(total_tables)}</strong> 개 테이블에서 데이터 변경이 감지되어 동기화 시간이 업데이트 되었습니다.</p>
+            <p style="margin-top: 10px;"><strong>사이클 소요 시간:</strong> {html.escape(duration_text)}</p>
         </div>
         """
-    
+
     table_rows = []
-    # 테이블 이름을 기준으로 정렬하여 항상 같은 순서로 보이도록 함
     sorted_tables = sorted(status_data.get('tables', {}).items())
-    
-    # 상태 텍스트 한글화 매핑
+
     status_map = {
         'pending': '대기',
         'in_progress': '진행중',
@@ -192,72 +196,78 @@ def generate_html_dashboard(status_data, interval, output_path, is_running=False
         'no_data': '변경 없음',
         'failed': '일시적 실패',
         'persistent_failure': '영구 실패',
-        'paused': '중지됨'
+        'paused': '중지됨',
     }
-    
+
     for table_name, data in sorted_tables:
-        if not data: continue # 데이터가 없으면 스킵
-        
-        status_key = data.get('status', 'pending')
-        # 만약 enabled가 False라면 상태를 paused로 강제
+        if not data:
+            continue
+
+        status_key = str(data.get('status', 'pending'))
         if data.get('enabled') is False:
             status_key = 'paused'
-            
-        status_text = status_map.get(status_key, status_key)
-        message = data.get('message', '대기')
-        status_class = f"status-{status_key}"
+
+        safe_status_key = status_key if status_key in status_map else 'pending'
+        status_text = html.escape(status_map.get(status_key, status_key))
+        message = html.escape(str(data.get('message', '대기')))
+        status_class = f"status-{safe_status_key}"
 
         duration = f"{data.get('duration', 0):.2f}" if data.get('duration') is not None else "N/A"
         processed = data.get('processed', '')
         errors = data.get('errors', '')
-        last_sync = data.get('last_sync_time', 'N/A')
+        last_sync = html.escape(str(data.get('last_sync_time', 'N/A')))
 
-        # 버튼 생성
+        safe_table_name = html.escape(str(table_name), quote=True)
+        processed_str = html.escape(str(processed)) if processed != '' else 'N/A'
+        errors_str = html.escape(str(errors)) if errors != '' else '0'
+
         if status_key == 'paused':
-            action_btn = f'<button class="btn btn-resume" onclick="toggleTable(\'{table_name}\', \'resume\')">재개</button>'
+            action_btn = (
+                f'<button class="btn btn-resume" data-table="{safe_table_name}" '
+                f'onclick="toggleTable(this.dataset.table, \'resume\')">재개</button>'
+            )
         else:
-            action_btn = f'<button class="btn btn-stop" onclick="toggleTable(\'{table_name}\', \'stop\')">중지</button>'
+            action_btn = (
+                f'<button class="btn btn-stop" data-table="{safe_table_name}" '
+                f'onclick="toggleTable(this.dataset.table, \'stop\')">중지</button>'
+            )
 
         row = f"""
         <tr>
-            <td>{table_name}</td>
+            <td>{safe_table_name}</td>
             <td class="{status_class}">{status_text}</td>
             <td style="font-family: monospace;">{last_sync}</td>
-            <td>{processed if processed != '' else 'N/A'}</td>
-            <td>{errors if errors != '' else '0'}</td>
-            <td>{duration}</td>
+            <td>{processed_str}</td>
+            <td>{errors_str}</td>
+            <td>{html.escape(duration)}</td>
             <td>{message}</td>
             <td>{action_btn}</td>
         </tr>
         """
         table_rows.append(row)
 
+    safe_interval = max(5, int(interval)) if str(interval).isdigit() or isinstance(interval, int) else 30
+    safe_last_updated = html.escape(str(status_data.get('last_updated', 'N/A')))
+
     html_content = HTML_TEMPLATE.format(
-        refresh_interval=interval,
-        last_updated=status_data.get('last_updated', 'N/A'),
+        refresh_interval=safe_interval,
+        last_updated=safe_last_updated,
         summary_section=summary_section_html,
         table_rows="\n".join(table_rows),
         service_status_text=service_status_text,
-        service_status_class=service_status_class
+        service_status_class=service_status_class,
     )
 
-    temp_output_path = output_path + ".tmp"
+    temp_output_path = f"{output_path}.{os.getpid()}.tmp"
     try:
-        # Atomic Write: Write to temp file first, then rename
         with open(temp_output_path, 'w', encoding='utf-8') as f:
             f.write(html_content)
-        
-        # Windows에서는 rename시 대상 파일이 있으면 에러가 날 수 있으므로 replace 사용
-        if os.path.exists(output_path):
-            os.replace(temp_output_path, output_path)
-        else:
-            os.rename(temp_output_path, output_path)
-            
+        os.replace(temp_output_path, output_path)
         logging.info(f"`{output_path}` 대시보드 파일이 업데이트되었습니다.")
     except IOError as e:
         logging.error(f"대시보드 파일 작성 실패: {e}")
-        # Clean up temp file if exists
         try:
             if os.path.exists(temp_output_path):
                 os.remove(temp_output_path)
-        except: pass
+        except OSError:
+            pass
