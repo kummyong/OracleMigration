@@ -395,16 +395,11 @@ def migrate(
             if probed:
                 if min_ts is None:
                     if not p_keys:
-                        if safe_hint_col:
-                            logging.warning(
-                                f"[{table_name}] hint_index_column({safe_hint_col}) 기준 사전 탐색 결과가 비어 있어 "
-                                f"오탐 삭제 방지를 위해 전체 구간 DELETE를 건너뜁니다."
-                            )
-                        else:
-                            del_sql = f'DELETE FROM {quoted_table} WHERE "{safe_date_col}" >= :1 AND "{safe_date_col}" < :2'
-                            with target_conn.cursor() as t_cur:
-                                t_cur.execute(del_sql, [start_date, end_date])
-                            target_conn.commit()
+                        # PK 없는 테이블은 앞에서 힌트 조건을 꺼 두므로 DELETE 범위와 조회 범위가 항상 같습니다.
+                        del_sql = f'DELETE FROM {quoted_table} WHERE "{safe_date_col}" >= :1 AND "{safe_date_col}" < :2'
+                        with target_conn.cursor() as t_cur:
+                            t_cur.execute(del_sql, [start_date, end_date])
+                        target_conn.commit()
                     logging.info(f"[{table_name}] 구간 내 변경 데이터 없음 (단일 스캔으로 빈 슬라이스 건너뜀)")
                     return {"processed": 0, "errors": 0, "max_ts": end_date}
                 elif p_keys:

@@ -1,3 +1,4 @@
+import concurrent.futures
 import copy
 import json
 import os
@@ -7,6 +8,7 @@ import threading
 import time
 import unittest
 import urllib.request
+import zlib
 from datetime import datetime, timedelta
 from http.server import HTTPServer
 
@@ -319,6 +321,10 @@ class LocalE2ETests(unittest.TestCase):
         with rss.cycle_status_lock:
             rss.cycle_status.clear()
             rss.cycle_status.update(self._orig["rss_status"])
+            rss._reconcile_in_flight.clear()
+        rss.RECONCILE_EXECUTOR = None
+        rss.shutdown_event.clear()
+        rss.wakeup_event.clear()
 
     def test_e2e_sync_merge_insert_schema_and_circuit_breaker(self):
         now = datetime.now().replace(microsecond=0)
@@ -500,10 +506,12 @@ class LocalE2ETests(unittest.TestCase):
         cfg = self._setup_late_commit_table(now, pks=["ID"])
 
         # 기록이 없으면 이번에는 시각만 저장 (재시작 직후 일괄 재조정 방지)
+        # 테이블명 crc32 기반 오프셋만큼 과거로 당겨 저장해 테이블별 재조정 시점을 분산
         rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
         self.assertEqual(self.target_store.get_rows("TB_LATE"), [])
+        offset_min = zlib.crc32(b"TB_LATE") % rss.DEFAULT_RECONCILE_INTERVAL_MINUTES
         with open(self.reconcile_path, "r", encoding="utf-8") as f:
-            self.assertEqual(json.load(f)["TB_LATE"], now.isoformat())
+            self.assertEqual(json.load(f)["TB_LATE"], (now - timedelta(minutes=offset_min)).isoformat())
 
         # 주기(기본 60분)가 지나지 않았으면 실행 안 함
         rss.sync_single_table(cfg, now + timedelta(minutes=5), self.source_pool, self.target_pool)
@@ -525,6 +533,385 @@ class LocalE2ETests(unittest.TestCase):
         cfg["reconcile_interval_minutes"] = 60
         rss.sync_single_table(cfg, now + timedelta(seconds=10), self.source_pool, self.target_pool)
         self.assertEqual(len(self.target_store.get_rows("TB_LATE")), 1)
+
+    def test_reconcile_first_record_is_staggered_per_table(self):
+        now = datetime(2026, 12, 19, 12, 0, 0)
+        names = [f"TB_SENSOR_{i:03d}" for i in range(1, 51)]
+        for name in names:
+            rss.reconcile_table({"table_name": name, "primary_keys": ["ID"], "date_column": "D"}, now)
+        with open(self.reconcile_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        offsets = {now - datetime.fromisoformat(saved[n]) for n in names}
+        # 50개 테이블이 한 시점에 몰리지 않고 여러 시점으로 분산되며, 모두 [0, 60분) 범위
+        self.assertGreater(len(offsets), 20)
+        self.assertTrue(all(timedelta(0) <= o < timedelta(minutes=60) for o in offsets))
+
+    def test_cfg_number_handles_null_zero_and_invalid(self):
+        cfg = {"table_name": "T", "a": None, "b": 0, "c": -5, "d": "abc", "e": float("nan"), "f": True, "g": "120"}
+        self.assertEqual(rss._cfg_number(cfg, "a", 60), 60)
+        self.assertEqual(rss._cfg_number(cfg, "b", 60), 0)
+        self.assertEqual(rss._cfg_number(cfg, "c", 60), 60)
+        self.assertEqual(rss._cfg_number(cfg, "d", 60), 60)
+        self.assertEqual(rss._cfg_number(cfg, "e", 60), 60)
+        self.assertEqual(rss._cfg_number(cfg, "f", 60), 60)
+        self.assertEqual(rss._cfg_number(cfg, "g", 60), 120)
+        self.assertEqual(rss._cfg_number(cfg, "missing", 60), 60)
+        # null 설정은 기본값(PK 테이블: 켜짐), 0은 꺼짐
+        self.assertEqual(rss._get_reconcile_settings({"primary_keys": ["ID"], "reconcile_interval_minutes": None})[0],
+                         rss.DEFAULT_RECONCILE_INTERVAL_MINUTES)
+        self.assertEqual(rss._get_reconcile_settings({"primary_keys": ["ID"], "reconcile_interval_minutes": 0})[0], 0)
+
+    def test_e2e_null_safety_margin_uses_default(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        cfg["safety_margin_seconds"] = None
+        cfg["reconcile_interval_minutes"] = 0
+        rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        self.assertIn(rss.cycle_status["tables"]["TB_LATE"]["status"], ("success", "no_data"))
+
+    def test_e2e_reconciling_status_shown_then_restored(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:
+            json.dump({"TB_LATE": (now - timedelta(hours=2)).isoformat()}, f)
+        seen = {}
+        orig_migrate = rss.migrate
+
+        def spy_migrate(**kwargs):
+            with rss.cycle_status_lock:
+                seen.setdefault("statuses", []).append(rss.cycle_status["tables"]["TB_LATE"]["status"])
+            return orig_migrate(**kwargs)
+
+        rss.migrate = spy_migrate
+        try:
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        finally:
+            rss.migrate = orig_migrate
+        # 첫 호출은 증분(in_progress), 두 번째 호출은 재조정(reconciling)
+        self.assertEqual(seen["statuses"], ["in_progress", "reconciling"])
+        info = rss.cycle_status["tables"]["TB_LATE"]
+        self.assertIn(info["status"], ("success", "no_data"))
+        self.assertIn("재조정 1건 확인", info["message"])
+        self.assertEqual(info["last_reconcile"], now.strftime("%Y-%m-%d %H:%M:%S"))
+        self.assertEqual(info["last_reconcile_result"], "1건 확인")
+        self.assertEqual(rss._reconcile_in_flight, set())
+
+    def test_e2e_pause_during_reconcile_is_not_overwritten(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:
+            json.dump({"TB_LATE": (now - timedelta(hours=2)).isoformat()}, f)
+        orig_reconcile = rss.reconcile_table
+
+        def fake_reconcile(table_config, sync_start_time, source_pool=None, target_pool=None, on_start=None, **_kw):
+            on_start(sync_start_time - timedelta(hours=3), sync_start_time)
+            with rss.cycle_status_lock:  # 재조정 도중 사용자가 [중지] 누름
+                rss.cycle_status["tables"]["TB_LATE"].update({"status": "paused", "enabled": False})
+            return {"processed": 0, "errors": 0, "max_ts": sync_start_time}
+
+        rss.reconcile_table = fake_reconcile
+        try:
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        finally:
+            rss.reconcile_table = orig_reconcile
+        self.assertEqual(rss.cycle_status["tables"]["TB_LATE"]["status"], "paused")
+
+    def test_reconcile_drops_broken_connection(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:
+            json.dump({"TB_LATE": (now - timedelta(hours=2)).isoformat()}, f)
+        calls = {"drop": 0, "release": 0}
+        pool = self.source_pool
+        pool.drop = lambda c: calls.__setitem__("drop", calls["drop"] + 1)
+        pool.release = lambda c: calls.__setitem__("release", calls["release"] + 1)
+        orig_migrate = rss.migrate
+
+        def broken_migrate(**kwargs):
+            raise FakeOracleError("DPY-4011: the database or network closed the connection")
+
+        rss.migrate = broken_migrate
+        try:
+            self.assertIsNone(rss.reconcile_table(cfg, now, pool, pool))
+        finally:
+            rss.migrate = orig_migrate
+        self.assertEqual(calls, {"drop": 2, "release": 0})
+
+    def _gate_reconcile_migrate(self, now, gate, started=None):
+        """재조정 호출(1시간보다 이전부터 읽는 migrate)만 gate가 열릴 때까지 멈추게 합니다."""
+        orig_migrate = rss.migrate
+
+        def gated(**kw):
+            if kw["start_date"] < now - timedelta(hours=1):
+                if started is not None:
+                    started.set()
+                gate.wait(5)
+            return orig_migrate(**kw)
+
+        return orig_migrate, gated
+
+    def test_e2e_background_reconcile_does_not_block_worker(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:
+            json.dump({"TB_LATE": (now - timedelta(hours=2)).isoformat()}, f)
+        gate, started = threading.Event(), threading.Event()
+        orig_migrate, rss.migrate = self._gate_reconcile_migrate(now, gate, started)
+        rss.RECONCILE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            t0 = time.monotonic()
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+            # 증분 워커는 재조정을 기다리지 않고 바로 끝남
+            self.assertLess(time.monotonic() - t0, 2)
+            self.assertTrue(started.wait(2))
+            self.assertIn("TB_LATE", rss._reconcile_in_flight)
+            self.assertEqual(rss.cycle_status["tables"]["TB_LATE"]["status"], "reconciling")
+            self.assertIn("재조정 중", rss.cycle_status["tables"]["TB_LATE"]["message"])
+            gate.set()
+            rss.RECONCILE_EXECUTOR.shutdown(wait=True)
+        finally:
+            gate.set()
+            rss.migrate = orig_migrate
+            rss.RECONCILE_EXECUTOR = None
+        info = rss.cycle_status["tables"]["TB_LATE"]
+        self.assertEqual(rss._reconcile_in_flight, set())
+        self.assertIn(info["status"], ("success", "no_data"))
+        self.assertEqual(info["last_reconcile_result"], "1건 확인")
+        self.assertEqual(len(self.target_store.get_rows("TB_LATE")), 1)
+
+    def test_e2e_queued_reconcile_skipped_when_paused(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        old_rec = (now - timedelta(hours=2)).isoformat()
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:
+            json.dump({"TB_LATE": old_rec}, f)
+        blocker = threading.Event()
+        rss.RECONCILE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            rss.RECONCILE_EXECUTOR.submit(blocker.wait, 5)  # 실행기를 점유해 재조정을 대기열에 묶어 둠
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+            self.assertEqual(rss.cycle_status["tables"]["TB_LATE"]["message"], "재조정 준비 중")
+            with rss.cycle_status_lock:  # 대기 중 사용자가 [중지]
+                rss.cycle_status["tables"]["TB_LATE"].update({"status": "paused", "enabled": False})
+            blocker.set()
+            rss.RECONCILE_EXECUTOR.shutdown(wait=True)
+        finally:
+            blocker.set()
+            rss.RECONCILE_EXECUTOR = None
+        self.assertEqual(rss.cycle_status["tables"]["TB_LATE"]["status"], "paused")
+        self.assertEqual(rss._reconcile_in_flight, set())
+        self.assertEqual(self.target_store.get_rows("TB_LATE"), [])  # 재조정 실행 안 됨
+        with open(self.reconcile_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["TB_LATE"], old_rec)  # 시각 미기록 -> 재개 후 다시 실행
+
+    def test_main_loop_keeps_cycling_other_tables_during_reconcile(self):
+        now = datetime.now().replace(microsecond=0)
+        tables = ("TB_A", "TB_B")
+        for t in tables:
+            for st in (self.source_store, self.target_store):
+                st.create_table(t, ["ID", "D"], pks=["ID"], rows=[{"ID": 1, "D": now - timedelta(minutes=5)}])
+            mu.update_last_sync_time(t, now - timedelta(minutes=1), rss.file_update_lock)
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:  # TB_A만 재조정 시점 도래
+            json.dump({"TB_A": (now - timedelta(hours=2)).isoformat(), "TB_B": now.isoformat()}, f)
+        with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
+            json.dump([{"table_name": t, "enabled": True, "primary_keys": ["ID"], "date_column": "D"} for t in tables], f)
+
+        class DummyServer:
+            def serve_forever(self): pass
+            def shutdown(self): pass
+            def server_close(self): pass
+
+        pools = iter([self.source_pool, self.target_pool])
+        calls = {t: 0 for t in tables}
+        gate, started = threading.Event(), threading.Event()
+        saved = {k: getattr(rss, k) for k in ("migrate", "sync_single_table", "get_session_pool", "get_db_current_time", "start_api_server")}
+        orig_sync = rss.sync_single_table
+
+        def counting_sync(cfg, *a):
+            calls[cfg["table_name"]] += 1
+            return orig_sync(cfg, *a)
+
+        _, rss.migrate = self._gate_reconcile_migrate(now, gate, started)
+        rss.sync_single_table = counting_sync
+        rss.get_session_pool = lambda *a, **k: next(pools)
+        rss.get_db_current_time = lambda *a, **k: now
+        rss.start_api_server = lambda port=8081: DummyServer()
+        rss.SYNC_INTERVAL_SECONDS = 0
+        loop = threading.Thread(target=rss.main_service_loop, daemon=True)
+        try:
+            loop.start()
+            self.assertTrue(started.wait(3))
+            deadline = time.monotonic() + 3
+            while calls["TB_B"] < 5 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            # TB_A 재조정이 멈춰 있는 동안에도 TB_B 증분은 계속 사이클을 돌고, TB_A 증분은 겹쳐 제출되지 않음
+            self.assertGreaterEqual(calls["TB_B"], 5)
+            self.assertEqual(calls["TB_A"], 1)
+            self.assertEqual(rss.cycle_status["tables"]["TB_A"]["status"], "reconciling")
+            gate.set()
+            deadline = time.monotonic() + 3
+            while "TB_A" in rss._reconcile_in_flight and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertNotIn("TB_A", rss._reconcile_in_flight)
+        finally:
+            gate.set()
+            rss.shutdown_event.set()
+            rss.wakeup_event.set()
+            loop.join(5)
+            for k, v in saved.items():
+                setattr(rss, k, v)
+        self.assertFalse(loop.is_alive())
+        self.assertIsNone(rss.RECONCILE_EXECUTOR)
+
+    def test_main_loop_waiting_table_keeps_incremental_sync(self):
+        """재조정 일꾼이 바쁠 때 차례를 기다리는 테이블도 평소 동기화를 계속해야 함 (대기열 없음)."""
+        now = datetime.now().replace(microsecond=0)
+        tables = ("TB_A", "TB_B", "TB_C")
+        for t in tables:
+            for st in (self.source_store, self.target_store):
+                st.create_table(t, ["ID", "D"], pks=["ID"], rows=[{"ID": 1, "D": now - timedelta(minutes=5)}])
+            mu.update_last_sync_time(t, now - timedelta(minutes=1), rss.file_update_lock)
+        old = (now - timedelta(hours=2)).isoformat()
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:  # TB_A, TB_B 둘 다 재조정 시점
+            json.dump({"TB_A": old, "TB_B": old, "TB_C": now.isoformat()}, f)
+        with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
+            json.dump([{"table_name": t, "enabled": True, "primary_keys": ["ID"], "date_column": "D"} for t in tables], f)
+
+        class DummyServer:
+            def serve_forever(self): pass
+            def shutdown(self): pass
+            def server_close(self): pass
+
+        pools = iter([self.source_pool, self.target_pool])
+        calls = {t: 0 for t in tables}
+        gate, first_started = threading.Event(), threading.Event()
+        running_rec = []
+        saved = {k: getattr(rss, k) for k in ("migrate", "sync_single_table", "get_session_pool", "get_db_current_time", "start_api_server")}
+        orig_sync, orig_migrate = rss.sync_single_table, rss.migrate
+
+        def counting_sync(cfg, *a):
+            calls[cfg["table_name"]] += 1
+            return orig_sync(cfg, *a)
+
+        def gated(**kw):
+            if kw["start_date"] < now - timedelta(hours=1):
+                running_rec.append(kw["table_name"])
+                if len(running_rec) == 1:  # 첫 재조정만 오래 걸리게
+                    first_started.set()
+                    gate.wait(5)
+            return orig_migrate(**kw)
+
+        rss.migrate, rss.sync_single_table = gated, counting_sync
+        rss.get_session_pool = lambda *a, **k: next(pools)
+        rss.get_db_current_time = lambda *a, **k: now
+        rss.start_api_server = lambda port=8081: DummyServer()
+        rss.SYNC_INTERVAL_SECONDS = 0
+        loop = threading.Thread(target=rss.main_service_loop, daemon=True)
+        try:
+            loop.start()
+            self.assertTrue(first_started.wait(3))
+            busy, waiting = running_rec[0], ({"TB_A", "TB_B"} - {running_rec[0]}).pop()
+            deadline = time.monotonic() + 3
+            while calls[waiting] < 5 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            # 재조정 중인 테이블만 쉬고, 차례를 기다리는 테이블은 평소 동기화를 계속함
+            self.assertGreaterEqual(calls[waiting], 5)
+            self.assertEqual(calls[busy], 1)
+            with rss.cycle_status_lock:
+                self.assertEqual(rss._reconcile_in_flight, {busy})
+                self.assertNotEqual(rss.cycle_status["tables"][waiting]["status"], "reconciling")
+            gate.set()
+            # 일꾼이 비면 기다리던 테이블도 다음 회차에 재조정됨
+            deadline = time.monotonic() + 3
+            while "last_reconcile_result" not in rss.cycle_status["tables"][waiting] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(rss.cycle_status["tables"][waiting].get("last_reconcile_result"), "1건 확인")
+        finally:
+            gate.set()
+            rss.shutdown_event.set()
+            rss.wakeup_event.set()
+            loop.join(5)
+            for k, v in saved.items():
+                setattr(rss, k, v)
+        self.assertFalse(loop.is_alive())
+        self.assertEqual(rss._reconcile_in_flight, set())
+
+    def test_e2e_reconcile_interrupted_by_shutdown_message(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:
+            json.dump({"TB_LATE": (now - timedelta(hours=2)).isoformat()}, f)
+        orig_reconcile = rss.reconcile_table
+
+        def interrupted(*a, **kw):  # 재조정 직전에 서비스 종료 신호가 들어와 바로 None 반환
+            rss.shutdown_event.set()
+            return None
+
+        rss.reconcile_table = interrupted
+        try:
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        finally:
+            rss.reconcile_table = orig_reconcile
+        info = rss.cycle_status["tables"]["TB_LATE"]
+        self.assertIn("재조정 중단(서비스 종료)", info["message"])
+        self.assertNotIn("재조정 실패", info["message"])
+        self.assertNotIn("last_reconcile", info)
+
+    def test_reconcile_drops_only_unhealthy_connection(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+
+        class HealthConn(FakeConnection):
+            def __init__(self, store, healthy):
+                super().__init__(store)
+                self._healthy = healthy
+
+            def is_healthy(self):
+                return self._healthy
+
+        class HealthPool(FakePool):
+            def __init__(self, store, healthy):
+                super().__init__(store)
+                self.healthy, self.dropped, self.released = healthy, 0, 0
+
+            def acquire(self):
+                return HealthConn(self.store, self.healthy)
+
+            def drop(self, conn):
+                self.dropped += 1
+
+            def release(self, conn):
+                self.released += 1
+
+        src_pool, tgt_pool = HealthPool(self.source_store, False), HealthPool(self.target_store, True)
+        orig_migrate = rss.migrate
+
+        def broken_migrate(**kwargs):
+            raise FakeOracleError("DPY-4011: the database or network closed the connection")
+
+        rss.migrate = broken_migrate
+        try:
+            self.assertIsNone(rss.reconcile_table(cfg, now, src_pool, tgt_pool, rec_start=now - timedelta(hours=3)))
+        finally:
+            rss.migrate = orig_migrate
+        # 끊긴 원본 연결만 버리고, 멀쩡한 대상 연결은 풀에 반납
+        self.assertEqual((src_pool.dropped, src_pool.released), (1, 0))
+        self.assertEqual((tgt_pool.dropped, tgt_pool.released), (0, 1))
+
+    def test_e2e_null_index_scan_gap_with_hint(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        cfg.update({"hint_index_column": "EVT_DT", "index_scan_gap_minutes": None, "reconcile_interval_minutes": 0})
+        rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        self.assertIn(rss.cycle_status["tables"]["TB_LATE"]["status"], ("success", "no_data"))
+
+    def test_dashboard_shows_last_reconcile(self):
+        status = {"tables": {"TB_X": {"status": "success", "enabled": True, "last_sync_time": "2026-12-19 10:00:00",
+                                      "last_reconcile": "2026-12-19 09:30:00", "last_reconcile_result": "<b>3건 확인</b>"}}}
+        generate_html_dashboard(status, 10, self.dashboard_path, True)
+        with open(self.dashboard_path, "r", encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn("재조정: 2026-12-19 09:30:00 (&lt;b&gt;3건 확인&lt;/b&gt;)", page)
 
     def test_e2e_per_table_safety_margin(self):
         now = datetime.now().replace(microsecond=0)

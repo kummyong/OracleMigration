@@ -26,7 +26,7 @@ HTML_TEMPLATE = """
         tr:hover {{ background-color: #f1f1f1; }}
         .status-success {{ color: #155724; background-color: #d4edda; }}
         .status-no_data {{ color: #555; }}
-        .status-in_progress {{ color: #004085; background-color: #cce5ff; }}
+        .status-in_progress, .status-reconciling {{ color: #004085; background-color: #cce5ff; }}
         .status-failed {{ color: #721c24; background-color: #f8d7da; font-weight: bold; }}
         .status-persistent_failure {{ color: #fff; background-color: #dc3545; font-weight: bold; }}
         .status-paused {{ color: #856404; background-color: #fff3cd; }}
@@ -193,6 +193,7 @@ def generate_html_dashboard(status_data, interval, output_path, is_running=False
     status_map = {
         'pending': '대기',
         'in_progress': '진행중',
+        'reconciling': '재조정 중',
         'success': '성공',
         'no_data': '변경 없음',
         'failed': '일시적 실패',
@@ -217,6 +218,15 @@ def generate_html_dashboard(status_data, interval, output_path, is_running=False
         processed = data.get('processed', '')
         errors = data.get('errors', '')
         last_sync = html.escape(str(data.get('last_sync_time', 'N/A')))
+        rec_time = data.get('last_reconcile')
+        rec_res = data.get('last_reconcile_result')
+        if rec_time:
+            rec_label = html.escape(str(rec_time))
+            if rec_res:
+                rec_label += f" ({html.escape(str(rec_res))})"
+            rec_html = f'<br><span style="font-size: 0.85em; color: #888;">재조정: {rec_label}</span>'
+        else:
+            rec_html = ""
 
         safe_table_name = html.escape(str(table_name), quote=True)
         processed_str = html.escape(str(processed)) if processed != '' else 'N/A'
@@ -237,7 +247,7 @@ def generate_html_dashboard(status_data, interval, output_path, is_running=False
         <tr>
             <td>{safe_table_name}</td>
             <td class="{status_class}">{status_text}</td>
-            <td style="font-family: monospace;">{last_sync}</td>
+            <td style="font-family: monospace;">{last_sync}{rec_html}</td>
             <td>{processed_str}</td>
             <td>{errors_str}</td>
             <td>{html.escape(duration)}</td>

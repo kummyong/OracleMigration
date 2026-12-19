@@ -3,11 +3,13 @@ import concurrent.futures
 import copy
 import json
 import logging
+import math
 import os
 import signal
 import threading
 import time
 import urllib.request
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -88,11 +90,18 @@ SAFETY_MARGIN_SECONDS = 60    # 안전 마진 기본값 (1분) - 커밋 지연 �
 # PK 없는 테이블은 재조정이 구간 전체 DELETE+INSERT가 되어 부하가 크므로 기본적으로 끕니다.
 DEFAULT_RECONCILE_INTERVAL_MINUTES = 60
 DEFAULT_RECONCILE_LOOKBACK_HOURS = 3
+# 재조정은 별도 실행기에서 돌려 사이클 장벽(모든 증분 워커 대기)을 막지 않습니다. 원본 부하를 위해 동시 1개.
+RECONCILE_MAX_WORKERS = 1
 SKIP_SOURCE_VALIDATION = True # 소스 DB 설정 검증 생략 여부 (PK가 None인 테이블만 조회)
 # ------------------------ #
 
 # 대시보드용 데이터를 담을 공유 딕셔너리
 cycle_status = {"tables": {}}
+
+# 재조정 실행기 (메인 루프에서 생성). None이면 증분 워커 스레드에서 바로 실행합니다(테스트 등).
+RECONCILE_EXECUTOR = None
+# 재조정 대기/실행 중인 테이블명. 이 테이블은 증분 제출을 건너뜁니다. cycle_status_lock으로 보호.
+_reconcile_in_flight = set()
 
 def _is_connection_error(exc, source_conn=None, target_conn=None):
     return is_connection_error(exc, source_conn, target_conn)
@@ -123,13 +132,30 @@ def _register_failure(status, now=None):
     return should_skip, remaining_min
 
 
+def _cfg_number(table_config, key, default):
+    """테이블 설정의 숫자 값을 읽습니다. 없거나 null이면 기본값, 0은 그대로(끔), 음수·비숫자는 경고 후 기본값."""
+    raw = table_config.get(key)
+    if raw is None:
+        return default
+    try:
+        if isinstance(raw, bool):
+            raise ValueError
+        val = float(raw)
+        if val < 0 or not math.isfinite(val):
+            raise ValueError
+        return val
+    except (TypeError, ValueError):
+        logging.warning(f"[{table_config.get('table_name', '?')}] '{key}' 잘못된 값({raw!r}) -> 기본값({default}) 사용")
+        return default
+
+
 def _get_reconcile_settings(table_config):
     """테이블별 재조정 스캔 (주기 분, 조회 범위 시간)을 반환합니다. 주기 0이면 꺼짐."""
-    has_pk = bool(table_config.get("primary_keys"))
-    default_interval = DEFAULT_RECONCILE_INTERVAL_MINUTES if has_pk else 0
-    interval = table_config.get("reconcile_interval_minutes", default_interval) or 0
-    lookback = table_config.get("reconcile_lookback_hours", DEFAULT_RECONCILE_LOOKBACK_HOURS) or 0
-    return max(0, float(interval)), max(0, float(lookback))
+    default_interval = DEFAULT_RECONCILE_INTERVAL_MINUTES if table_config.get("primary_keys") else 0
+    return (
+        _cfg_number(table_config, "reconcile_interval_minutes", default_interval),
+        _cfg_number(table_config, "reconcile_lookback_hours", DEFAULT_RECONCILE_LOOKBACK_HOURS),
+    )
 
 
 def _load_reconcile_times():
@@ -153,36 +179,68 @@ def _save_reconcile_time(table_name, when):
             logging.error(f"[{table_name}] 재조정 시각 저장 실패: {e}")
 
 
-def reconcile_table(table_config, sync_start_time, source_pool=None, target_pool=None):
-    """최근 lookback 구간을 다시 읽어 안전 마진보다 늦게 커밋된 행을 보정합니다.
+def _reconcile_due(table_config, sync_start_time):
+    """지금 재조정 스캔을 할 때인지 판단해 (due, rec_start)를 반환합니다.
 
-    - last_sync와 서킷 브레이커 카운트는 건드리지 않습니다 (증분 동기화와 완전 분리).
     - 마지막 재조정 시각은 파일에 저장해 재시작 직후 모든 테이블이 한꺼번에 재조정하지 않게 합니다.
-      기록이 없으면 지금을 기준으로 저장만 하고 다음 주기부터 실행합니다.
-    - 실패해도 시도 시각을 기록해 10초마다 큰 구간을 반복 재시도하지 않습니다.
+    - 기록이 없으면 테이블명 기반 오프셋으로 분산한 시각을 저장만 하고 다음 주기부터 실행합니다.
     """
+    if shutdown_event.is_set():
+        return False, None
     table_name = table_config["table_name"]
     interval_min, lookback_h = _get_reconcile_settings(table_config)
     if interval_min <= 0 or lookback_h <= 0:
-        return None
+        return False, None
 
     with file_update_lock:
         last_str = _load_reconcile_times().get(table_name.upper())
     if not last_str:
-        _save_reconcile_time(table_name, sync_start_time)
-        return None
+        # 내장 hash()는 프로세스마다 달라지므로 crc32로 재시작 후에도 같은 오프셋을 씁니다.
+        offset_min = (zlib.crc32(table_name.upper().encode("utf-8")) & 0xFFFFFFFF) % interval_min
+        _save_reconcile_time(table_name, sync_start_time - timedelta(minutes=offset_min))
+        return False, None
     try:
         last_rec = datetime.fromisoformat(last_str)
     except ValueError:
         last_rec = None
     if last_rec is not None and sync_start_time - last_rec < timedelta(minutes=interval_min):
-        return None
+        return False, None
+    return True, sync_start_time - timedelta(hours=lookback_h)
 
-    rec_start = sync_start_time - timedelta(hours=lookback_h)
+
+def _is_conn_broken(conn, exc):
+    """연결 하나가 끊겼는지 판단합니다. is_healthy()가 있으면 그것만 믿고, 없을 때만 오류 메시지 코드로 판단합니다."""
+    is_healthy = getattr(conn, "is_healthy", None)
+    if callable(is_healthy):
+        try:
+            return not is_healthy()
+        except Exception:
+            return True
+    return exc is not None and is_connection_error(exc)
+
+
+def reconcile_table(table_config, sync_start_time, source_pool=None, target_pool=None, on_start=None, rec_start=None):
+    """최근 lookback 구간을 다시 읽어 안전 마진보다 늦게 커밋된 행을 보정합니다.
+
+    - last_sync와 서킷 브레이커 카운트는 건드리지 않습니다 (증분 동기화와 완전 분리).
+    - rec_start를 주지 않으면 _reconcile_due로 실행 시점인지 먼저 판단합니다.
+    - 실패해도 시도 시각을 기록해 10초마다 큰 구간을 반복 재시도하지 않습니다.
+    - on_start(rec_start, rec_end)는 실제 스캔을 시작할 때만 호출됩니다(대시보드 상태 표시용).
+    """
+    if shutdown_event.is_set():
+        return None
+    table_name = table_config["table_name"]
+    if rec_start is None:
+        due, rec_start = _reconcile_due(table_config, sync_start_time)
+        if not due:
+            return None
+
     logging.info(f"[{table_name}] 재조정 스캔 시작: {rec_start.isoformat()} ~ {sync_start_time.isoformat()}")
     _save_reconcile_time(table_name, sync_start_time)
+    if on_start:
+        on_start(rec_start, sync_start_time)
 
-    source_conn, target_conn = None, None
+    source_conn, target_conn, last_exc = None, None, None
     try:
         source_conn = (
             acquire_connection_with_retry(source_pool, "Source") if source_pool else get_db_connection(SOURCE_DB_CONFIG)
@@ -200,7 +258,7 @@ def reconcile_table(table_config, sync_start_time, source_pool=None, target_pool
             source_conn=source_conn,
             target_conn=target_conn,
             hint_index_column=table_config.get("hint_index_column"),
-            index_scan_gap_minutes=table_config.get("index_scan_gap_minutes", 0),
+            index_scan_gap_minutes=_cfg_number(table_config, "index_scan_gap_minutes", 0),
             hint=table_config.get("hint"),
         )
         if result["errors"]:
@@ -209,6 +267,7 @@ def reconcile_table(table_config, sync_start_time, source_pool=None, target_pool
             logging.info(f"[{table_name}] 재조정 스캔 완료: {result['processed']}건 확인")
         return result
     except Exception as e:
+        last_exc = e
         logging.warning(f"[{table_name}] 재조정 스캔 실패 (증분 동기화에는 영향 없음, 다음 주기에 재시도): {e}")
         return None
     finally:
@@ -216,7 +275,9 @@ def reconcile_table(table_config, sync_start_time, source_pool=None, target_pool
             if conn is None:
                 continue
             try:
-                if pool:
+                if pool and _is_conn_broken(conn, last_exc):
+                    pool.drop(conn)  # 끊긴 연결만 풀에 돌려주지 않고 버림 (멀쩡한 반대쪽 연결은 반납)
+                elif pool:
                     pool.release(conn)
                 else:
                     conn.close()
@@ -559,7 +620,7 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
 
     try:
         logging.info(f"[{table_name}] Previous sync time: {last_sync.isoformat()}")
-        safety_margin = table_config.get("safety_margin_seconds", SAFETY_MARGIN_SECONDS)
+        safety_margin = _cfg_number(table_config, "safety_margin_seconds", SAFETY_MARGIN_SECONDS)
         start_date = last_sync - timedelta(seconds=safety_margin)
         logging.info(
             f"[{table_name}] 안전 마진 {safety_margin}초 적용: "
@@ -617,7 +678,7 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
                     target_conn=target_conn,
                     update_callback=_sync_progress_callback,
                     hint_index_column=table_config.get("hint_index_column"),
-                    index_scan_gap_minutes=table_config.get("index_scan_gap_minutes", 0),
+                    index_scan_gap_minutes=_cfg_number(table_config, "index_scan_gap_minutes", 0),
                     hint=table_config.get("hint"),
                 )
 
@@ -787,16 +848,83 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
 
     # 증분 동기화가 정상일 때만 주기적 재조정 스캔 (늦게 커밋된 데이터 보정)
     with cycle_status_lock:
-        incremental_ok = cycle_status["tables"][table_name].get("status") in ("success", "no_data")
-    if incremental_ok:
-        rec_result = reconcile_table(table_config, sync_start_time, source_pool, target_pool)
-        if rec_result is not None:
+        info = cycle_status["tables"][table_name]
+        orig_status = info.get("status")
+        orig_msg = info.get("message", "")
+        incremental_ok = orig_status in ("success", "no_data")
+    if not incremental_ok:
+        return
+    due, rec_start = _reconcile_due(table_config, sync_start_time)
+    if not due:
+        return
+
+    with cycle_status_lock:
+        info = cycle_status["tables"][table_name]
+        # 이미 실행 중이거나, 그 사이 상태가 바뀌었으면(예: [중지]) 제출하지 않음
+        if table_name in _reconcile_in_flight or info.get("status") != orig_status:
+            return
+        if RECONCILE_EXECUTOR is not None and len(_reconcile_in_flight) >= RECONCILE_MAX_WORKERS:
+            logging.debug(f"[{table_name}] 재조정 일꾼이 바빠 다음 회차에 다시 시도합니다.")
+            return
+        _reconcile_in_flight.add(table_name)
+        info.update({"status": "reconciling", "message": "재조정 준비 중"})
+
+    def _do_reconcile():
+        rec_result, ran = None, False
+        try:
             with cycle_status_lock:
-                cycle_status["tables"][table_name]["last_reconcile"] = sync_start_time.strftime("%Y-%m-%d %H:%M:%S")
+                info = cycle_status["tables"][table_name]
+                # 대기 중 사용자가 [중지]를 눌렀으면 이번 재조정은 건너뜀 (시각 미기록 -> 재개 후 다시 실행)
+                ran = info.get("enabled", True) and info.get("status") == "reconciling"
+            if ran:
+
+                def _mark_started(r_start, r_end):
+                    with cycle_status_lock:
+                        info = cycle_status["tables"][table_name]
+                        if info.get("status") == "reconciling":
+                            info["message"] = f"재조정 중 {r_start:%m-%d %H:%M}~{r_end:%m-%d %H:%M}"
+
+                rec_result = reconcile_table(
+                    table_config, sync_start_time, source_pool, target_pool,
+                    on_start=_mark_started, rec_start=rec_start,
+                )
+        finally:
+            if rec_result is None and shutdown_event.is_set():
+                suffix = "중단(서비스 종료)"
+            elif rec_result is None:
+                suffix = "실패"
+            elif rec_result["errors"]:
+                suffix = f"오류 {rec_result['errors']}건"
+            else:
+                suffix = f"{rec_result['processed']}건 확인"
+            with cycle_status_lock:
+                _reconcile_in_flight.discard(table_name)
+                info = cycle_status["tables"][table_name]
+                # 재조정 중 사용자가 [중지]를 누른 경우 등, 상태가 바뀌었으면 덮어쓰지 않음
+                if info.get("status") == "reconciling":
+                    info["status"] = orig_status
+                    info["message"] = f"{orig_msg} | 재조정 {suffix}" if ran else orig_msg
+                if ran and not shutdown_event.is_set():
+                    info["last_reconcile"] = sync_start_time.strftime("%Y-%m-%d %H:%M:%S")
+                    info["last_reconcile_result"] = suffix
+
+    executor = RECONCILE_EXECUTOR
+    if executor is None:
+        _do_reconcile()  # 메인 루프 밖(테스트 등): 같은 스레드에서 바로 실행
+        return
+    try:
+        executor.submit(_do_reconcile)
+    except RuntimeError:  # 종료 중이라 실행기가 닫힘
+        with cycle_status_lock:
+            _reconcile_in_flight.discard(table_name)
+            info = cycle_status["tables"][table_name]
+            if info.get("status") == "reconciling":
+                info.update({"status": orig_status, "message": orig_msg})
 
 
 def main_service_loop():
     """메인 서비스 루프. 주기적으로 모든 테이블의 동기화를 트리거하고 대시보드를 생성합니다."""
+    global RECONCILE_EXECUTOR
     logging.info("실시간 동기화 서비스를 시작합니다.")
 
     table_configs = load_table_configs()
@@ -836,6 +964,8 @@ def main_service_loop():
         api_thread = threading.Thread(target=api_server.serve_forever, name="DashboardAPI", daemon=True)
         api_thread.start()
 
+        RECONCILE_EXECUTOR = ThreadPoolExecutor(max_workers=RECONCILE_MAX_WORKERS, thread_name_prefix="ReconcileWorker")
+
         with ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="SyncWorker") as executor:
             while not shutdown_event.is_set():
                 with service_state_lock:
@@ -858,34 +988,30 @@ def main_service_loop():
                     wakeup_event.clear()
                     continue
 
+                # 상태 초기화와 제출 대상 결정을 한 번의 잠금 안에서 해, 재조정 대기/실행 중인 테이블은
+                # 상태를 덮어쓰지 않고 증분 제출도 건너뜁니다 (같은 테이블 증분·재조정 동시 실행 방지).
                 with cycle_status_lock:
                     cycle_status["last_updated"] = cycle_start_time.strftime("%Y-%m-%d %H:%M:%S")
+                    submit_configs = []
                     for config in enriched_configs:
                         t_name = config["table_name"]
-                        if cycle_status["tables"][t_name].get("enabled", True):
+                        if not cycle_status["tables"][t_name].get("enabled", True):
+                            logging.info(f"[{t_name}] 중지 상태이므로 이번 사이클에서 제외합니다.")
+                        elif t_name in _reconcile_in_flight:
+                            logging.info(f"[{t_name}] 재조정 대기/실행 중이므로 이번 사이클 증분을 건너뜁니다.")
+                        else:
                             cycle_status["tables"][t_name].update(
                                 {"status": "in_progress", "message": "작업 시작 중..."}
                             )
+                            submit_configs.append(config)
                     status_copy = copy.deepcopy(cycle_status)
 
                 generate_html_dashboard(status_copy, current_interval, DASHBOARD_ABS_PATH, is_running)
 
-                futures = []
-                with cycle_status_lock:
-                    for config in enriched_configs:
-                        t_name = config["table_name"]
-                        if cycle_status["tables"][t_name].get("enabled", True):
-                            futures.append(
-                                executor.submit(
-                                    sync_single_table,
-                                    config,
-                                    cycle_start_time,
-                                    source_pool,
-                                    target_pool,
-                                )
-                            )
-                        else:
-                            logging.info(f"[{t_name}] 중지 상태이므로 이번 사이클에서 제외합니다.")
+                futures = [
+                    executor.submit(sync_single_table, config, cycle_start_time, source_pool, target_pool)
+                    for config in submit_configs
+                ]
 
                 done, not_done = concurrent.futures.wait(futures, timeout=10)
                 while not_done and not shutdown_event.is_set():
@@ -894,7 +1020,7 @@ def main_service_loop():
                         running_tables = [
                             name
                             for name, info in cycle_status["tables"].items()
-                            if info.get("status") == "in_progress"
+                            if info.get("status") in ("in_progress", "reconciling")
                         ]
                     with service_state_lock:
                         cur_interval = SYNC_INTERVAL_SECONDS
@@ -932,6 +1058,13 @@ def main_service_loop():
                 wakeup_event.wait(timeout=cur_interval)
                 wakeup_event.clear()
     finally:
+        if RECONCILE_EXECUTOR is not None:
+            # 대기 중인 재조정은 취소하고, 실행 중인 1건은 끝날 때까지 기다린 뒤 세션 풀을 닫습니다.
+            logging.info("재조정 실행기를 종료합니다 (실행 중인 재조정 완료 대기)...")
+            RECONCILE_EXECUTOR.shutdown(wait=True, cancel_futures=True)
+            RECONCILE_EXECUTOR = None
+            with cycle_status_lock:
+                _reconcile_in_flight.clear()
         if api_server:
             try:
                 api_server.shutdown()
