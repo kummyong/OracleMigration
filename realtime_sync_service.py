@@ -42,6 +42,7 @@ SCRIPT_DIR = os.path.abspath(os.path.dirname(__file__))
 DASHBOARD_ABS_PATH = os.path.join(SCRIPT_DIR, DASHBOARD_FILE)
 SERVICE_CONFIG_FILE = os.path.join(SCRIPT_DIR, "service_config.json")
 SKIPPED_RANGES_FILE = os.path.join(SCRIPT_DIR, "logs", "skipped_ranges.jsonl")
+RECONCILE_STATE_FILE = os.path.join(SCRIPT_DIR, "last_reconcile.json")
 
 # 스레드 간 공유 데이터 보호를 위한 Lock 및 동기화 이벤트
 file_update_lock = threading.Lock()     # last_sync.json 및 skipped_ranges.jsonl 보호
@@ -81,7 +82,12 @@ MAX_WORKERS = 10
 FETCH_SIZE = 10000
 MAX_CONSECUTIVE_FAILURES = 3  # 연속 실패 최소 횟수 (서킷 브레이커 조건 1)
 MAX_FAILURE_DURATION_MINUTES = 30  # 첫 실패 후 경과 시간 (서킷 브레이커 조건 2, 두 조건 모두 충족 시 구간 건너뜀)
-SAFETY_MARGIN_SECONDS = 60    # 안전 마진 (1분) - 커밋 지연 데이터 누락 방지
+SAFETY_MARGIN_SECONDS = 60    # 안전 마진 기본값 (1분) - 커밋 지연 데이터 누락 방지 (테이블별 safety_margin_seconds로 변경 가능)
+# 재조정(Reconcile) 스캔 기본값: 안전 마진보다 늦게 커밋된 데이터를 주기적으로 다시 읽어 보정합니다.
+# 테이블별 reconcile_interval_minutes / reconcile_lookback_hours로 변경 가능 (0이면 끔).
+# PK 없는 테이블은 재조정이 구간 전체 DELETE+INSERT가 되어 부하가 크므로 기본적으로 끕니다.
+DEFAULT_RECONCILE_INTERVAL_MINUTES = 60
+DEFAULT_RECONCILE_LOOKBACK_HOURS = 3
 SKIP_SOURCE_VALIDATION = True # 소스 DB 설정 검증 생략 여부 (PK가 None인 테이블만 조회)
 # ------------------------ #
 
@@ -115,6 +121,107 @@ def _register_failure(status, now=None):
     should_skip = failures >= MAX_CONSECUTIVE_FAILURES and elapsed >= limit_sec
     remaining_min = max(0, int((limit_sec - elapsed + 59) // 60))
     return should_skip, remaining_min
+
+
+def _get_reconcile_settings(table_config):
+    """테이블별 재조정 스캔 (주기 분, 조회 범위 시간)을 반환합니다. 주기 0이면 꺼짐."""
+    has_pk = bool(table_config.get("primary_keys"))
+    default_interval = DEFAULT_RECONCILE_INTERVAL_MINUTES if has_pk else 0
+    interval = table_config.get("reconcile_interval_minutes", default_interval) or 0
+    lookback = table_config.get("reconcile_lookback_hours", DEFAULT_RECONCILE_LOOKBACK_HOURS) or 0
+    return max(0, float(interval)), max(0, float(lookback))
+
+
+def _load_reconcile_times():
+    try:
+        with open(RECONCILE_STATE_FILE, "r", encoding="utf-8-sig") as f:
+            return {k.upper(): v for k, v in json.load(f).items()}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logging.warning(f"재조정 상태 파일 로드 실패 (빈 상태로 시작): {e}")
+        return {}
+
+
+def _save_reconcile_time(table_name, when):
+    with file_update_lock:
+        times = _load_reconcile_times()
+        times[table_name.upper()] = when.isoformat()
+        try:
+            atomic_write_json(RECONCILE_STATE_FILE, times, encoding="utf-8", indent=4)
+        except Exception as e:
+            logging.error(f"[{table_name}] 재조정 시각 저장 실패: {e}")
+
+
+def reconcile_table(table_config, sync_start_time, source_pool=None, target_pool=None):
+    """최근 lookback 구간을 다시 읽어 안전 마진보다 늦게 커밋된 행을 보정합니다.
+
+    - last_sync와 서킷 브레이커 카운트는 건드리지 않습니다 (증분 동기화와 완전 분리).
+    - 마지막 재조정 시각은 파일에 저장해 재시작 직후 모든 테이블이 한꺼번에 재조정하지 않게 합니다.
+      기록이 없으면 지금을 기준으로 저장만 하고 다음 주기부터 실행합니다.
+    - 실패해도 시도 시각을 기록해 10초마다 큰 구간을 반복 재시도하지 않습니다.
+    """
+    table_name = table_config["table_name"]
+    interval_min, lookback_h = _get_reconcile_settings(table_config)
+    if interval_min <= 0 or lookback_h <= 0:
+        return None
+
+    with file_update_lock:
+        last_str = _load_reconcile_times().get(table_name.upper())
+    if not last_str:
+        _save_reconcile_time(table_name, sync_start_time)
+        return None
+    try:
+        last_rec = datetime.fromisoformat(last_str)
+    except ValueError:
+        last_rec = None
+    if last_rec is not None and sync_start_time - last_rec < timedelta(minutes=interval_min):
+        return None
+
+    rec_start = sync_start_time - timedelta(hours=lookback_h)
+    logging.info(f"[{table_name}] 재조정 스캔 시작: {rec_start.isoformat()} ~ {sync_start_time.isoformat()}")
+    _save_reconcile_time(table_name, sync_start_time)
+
+    source_conn, target_conn = None, None
+    try:
+        source_conn = (
+            acquire_connection_with_retry(source_pool, "Source") if source_pool else get_db_connection(SOURCE_DB_CONFIG)
+        )
+        target_conn = (
+            acquire_connection_with_retry(target_pool, "Target") if target_pool else get_db_connection(TARGET_DB_CONFIG)
+        )
+        result = migrate(
+            table_name=table_name,
+            p_keys=table_config["primary_keys"],
+            date_column_name=table_config["date_column"],
+            fetchsize=FETCH_SIZE,
+            start_date=rec_start,
+            end_date=sync_start_time,
+            source_conn=source_conn,
+            target_conn=target_conn,
+            hint_index_column=table_config.get("hint_index_column"),
+            index_scan_gap_minutes=table_config.get("index_scan_gap_minutes", 0),
+            hint=table_config.get("hint"),
+        )
+        if result["errors"]:
+            logging.warning(f"[{table_name}] 재조정 스캔 중 적재 오류 {result['errors']}건 (다음 재조정 주기에 다시 시도)")
+        else:
+            logging.info(f"[{table_name}] 재조정 스캔 완료: {result['processed']}건 확인")
+        return result
+    except Exception as e:
+        logging.warning(f"[{table_name}] 재조정 스캔 실패 (증분 동기화에는 영향 없음, 다음 주기에 재시도): {e}")
+        return None
+    finally:
+        for pool, conn in ((source_pool, source_conn), (target_pool, target_conn)):
+            if conn is None:
+                continue
+            try:
+                if pool:
+                    pool.release(conn)
+                else:
+                    conn.close()
+            except Exception:
+                pass
 
 
 def _skip_eta_text(status, remaining_min):
@@ -452,9 +559,10 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
 
     try:
         logging.info(f"[{table_name}] Previous sync time: {last_sync.isoformat()}")
-        start_date = last_sync - timedelta(seconds=SAFETY_MARGIN_SECONDS)
+        safety_margin = table_config.get("safety_margin_seconds", SAFETY_MARGIN_SECONDS)
+        start_date = last_sync - timedelta(seconds=safety_margin)
         logging.info(
-            f"[{table_name}] 안전 마진 {SAFETY_MARGIN_SECONDS}초 적용: "
+            f"[{table_name}] 안전 마진 {safety_margin}초 적용: "
             f"{last_sync.isoformat()}부터가 아닌 {start_date.isoformat()}부터 스캔합니다."
         )
         logging.info(f"[{table_name}] Current cycle window end: {sync_start_time.isoformat()}")
@@ -676,6 +784,15 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
             cycle_status["tables"][table_name]["duration"] = duration
 
         logging.info(f"[{table_name}] 테이블 작업 종료.")
+
+    # 증분 동기화가 정상일 때만 주기적 재조정 스캔 (늦게 커밋된 데이터 보정)
+    with cycle_status_lock:
+        incremental_ok = cycle_status["tables"][table_name].get("status") in ("success", "no_data")
+    if incremental_ok:
+        rec_result = reconcile_table(table_config, sync_start_time, source_pool, target_pool)
+        if rec_result is not None:
+            with cycle_status_lock:
+                cycle_status["tables"][table_name]["last_reconcile"] = sync_start_time.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def main_service_loop():

@@ -272,6 +272,7 @@ class LocalE2ETests(unittest.TestCase):
         self.last_sync_path = os.path.join(self.temp_dir.name, "last_sync.json")
         self.dashboard_path = os.path.join(self.temp_dir.name, "dashboard.html")
         self.skipped_ranges_path = os.path.join(self.temp_dir.name, "logs", "skipped_ranges.jsonl")
+        self.reconcile_path = os.path.join(self.temp_dir.name, "last_reconcile.json")
 
         # Save original globals
         self._orig = {
@@ -282,6 +283,7 @@ class LocalE2ETests(unittest.TestCase):
             "rss_service_file": rss.SERVICE_CONFIG_FILE,
             "rss_dashboard_file": rss.DASHBOARD_ABS_PATH,
             "rss_skipped_file": rss.SKIPPED_RANGES_FILE,
+            "rss_reconcile_file": rss.RECONCILE_STATE_FILE,
             "rss_running": rss.SERVICE_RUNNING,
             "rss_interval": rss.SYNC_INTERVAL_SECONDS,
             "rss_status": copy.deepcopy(rss.cycle_status),
@@ -294,6 +296,7 @@ class LocalE2ETests(unittest.TestCase):
         rss.SERVICE_CONFIG_FILE = self.service_cfg_path
         rss.DASHBOARD_ABS_PATH = self.dashboard_path
         rss.SKIPPED_RANGES_FILE = self.skipped_ranges_path
+        rss.RECONCILE_STATE_FILE = self.reconcile_path
         rss.SERVICE_RUNNING = True
         rss.SYNC_INTERVAL_SECONDS = 30
 
@@ -310,6 +313,7 @@ class LocalE2ETests(unittest.TestCase):
         rss.SERVICE_CONFIG_FILE = self._orig["rss_service_file"]
         rss.DASHBOARD_ABS_PATH = self._orig["rss_dashboard_file"]
         rss.SKIPPED_RANGES_FILE = self._orig["rss_skipped_file"]
+        rss.RECONCILE_STATE_FILE = self._orig["rss_reconcile_file"]
         rss.SERVICE_RUNNING = self._orig["rss_running"]
         rss.SYNC_INTERVAL_SECONDS = self._orig["rss_interval"]
         with rss.cycle_status_lock:
@@ -461,6 +465,75 @@ class LocalE2ETests(unittest.TestCase):
         with open(self.last_sync_path, "r", encoding="utf-8") as f:
             sync_times = json.load(f)
         self.assertEqual(sync_times["TB_USERS"], idle_cycle_end.isoformat())
+
+    def _setup_late_commit_table(self, now, pks):
+        late_ts = now - timedelta(minutes=30)
+        self.source_store.create_table(
+            "TB_LATE", ["ID", "VAL", "EVT_DT"], pks=pks,
+            rows=[{"ID": 1, "VAL": "late_commit", "EVT_DT": late_ts}],
+        )
+        self.target_store.create_table("TB_LATE", ["ID", "VAL", "EVT_DT"], pks=pks, rows=[])
+        # 증분 동기화는 이미 10분 전까지 진행됨 -> 30분 전 시각의 행은 안전 마진(60초) 밖이라 증분으로는 못 잡음
+        mu.update_last_sync_time("TB_LATE", now - timedelta(minutes=10), rss.file_update_lock)
+        cfg = {"table_name": "TB_LATE", "enabled": True, "primary_keys": pks, "date_column": "EVT_DT"}
+        rss.cycle_status = {"tables": {"TB_LATE": {"status": "pending", "message": "대기", "enabled": True, "consecutive_failures": 0}}}
+        return cfg
+
+    def test_e2e_reconcile_recovers_late_committed_row(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:
+            json.dump({"TB_LATE": (now - timedelta(hours=2)).isoformat()}, f)
+
+        rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+
+        self.assertEqual([r["VAL"] for r in self.target_store.get_rows("TB_LATE")], ["late_commit"])
+        with open(self.reconcile_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["TB_LATE"], now.isoformat())
+        # 재조정은 last_sync를 과거로 되돌리지 않음
+        with open(self.last_sync_path, "r", encoding="utf-8") as f:
+            self.assertGreaterEqual(datetime.fromisoformat(json.load(f)["TB_LATE"]), now - timedelta(minutes=10))
+        self.assertEqual(rss.cycle_status["tables"]["TB_LATE"]["consecutive_failures"], 0)
+
+    def test_e2e_reconcile_first_run_only_records_and_not_due_skips(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+
+        # 기록이 없으면 이번에는 시각만 저장 (재시작 직후 일괄 재조정 방지)
+        rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        self.assertEqual(self.target_store.get_rows("TB_LATE"), [])
+        with open(self.reconcile_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["TB_LATE"], now.isoformat())
+
+        # 주기(기본 60분)가 지나지 않았으면 실행 안 함
+        rss.sync_single_table(cfg, now + timedelta(minutes=5), self.source_pool, self.target_pool)
+        self.assertEqual(self.target_store.get_rows("TB_LATE"), [])
+
+        # 주기가 지나면 실행되어 늦은 행을 보정
+        rss.sync_single_table(cfg, now + timedelta(minutes=61), self.source_pool, self.target_pool)
+        self.assertEqual(len(self.target_store.get_rows("TB_LATE")), 1)
+
+    def test_e2e_reconcile_off_by_default_for_no_pk_table(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=[])
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:
+            json.dump({"TB_LATE": (now - timedelta(hours=2)).isoformat()}, f)
+        rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        self.assertEqual(self.target_store.get_rows("TB_LATE"), [])
+
+        # 테이블별 설정으로 켜면 동작
+        cfg["reconcile_interval_minutes"] = 60
+        rss.sync_single_table(cfg, now + timedelta(seconds=10), self.source_pool, self.target_pool)
+        self.assertEqual(len(self.target_store.get_rows("TB_LATE")), 1)
+
+    def test_e2e_per_table_safety_margin(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        cfg["reconcile_interval_minutes"] = 0
+        cfg["safety_margin_seconds"] = 3600  # 1시간 마진이면 증분만으로 30분 전 행을 잡음
+        rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        self.assertEqual(len(self.target_store.get_rows("TB_LATE")), 1)
+        self.assertFalse(os.path.exists(self.reconcile_path))
 
     def test_e2e_mid_slice_dpy_disconnect_does_not_lose_remaining_chunks(self):
         """P0-1 & P0-4: 슬라이스 중간 청크 후 DPY-4011 연결 끊김 시 재시도에서 나머지 청크가 유실되지 않는지 검증"""

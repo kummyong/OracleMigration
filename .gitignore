@@ -23,6 +23,7 @@ sync_status.html
 dashboard.html
 last_sync.json
 last_sync_times.json
+last_reconcile.json
 service_config.json
 
 # Configuration file - IMPORTANT: Contains credentials
