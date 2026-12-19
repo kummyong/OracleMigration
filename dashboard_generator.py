@@ -2,6 +2,7 @@
 import html
 import logging
 import os
+import threading
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -258,7 +259,7 @@ def generate_html_dashboard(status_data, interval, output_path, is_running=False
         service_status_class=service_status_class,
     )
 
-    temp_output_path = f"{output_path}.{os.getpid()}.tmp"
+    temp_output_path = f"{output_path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(temp_output_path, 'w', encoding='utf-8') as f:
             f.write(html_content)

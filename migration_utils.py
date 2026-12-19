@@ -14,6 +14,52 @@ TIME_SLICE_MINUTES = 60
 
 _SAFE_IDENT_RE = re.compile(r'^[A-Za-z0-9_$#]+$')
 
+# 연결 재시도 대상 오류 코드 (oracledb Thin DPY-* 및 구 ODPI-C DPI-*, Oracle 네트워크 오류)
+CONNECTION_ERROR_CODES = (
+    "DPY-1001",
+    "DPY-4011",
+    "DPY-6005",
+    "DPI-1010",
+    "DPI-1080",
+    "ORA-03113",
+    "ORA-03114",
+    "ORA-03135",
+    "ORA-12170",
+    "ORA-12514",
+    "ORA-12541",
+)
+
+
+def is_connection_error(exc, *conns):
+    """예외 메시지 또는 연결 객체 상태(is_healthy)를 기반으로 연결 오류 여부를 판별합니다."""
+    error_str = str(exc)
+    if any(code in error_str for code in CONNECTION_ERROR_CODES):
+        return True
+    for conn in conns:
+        if conn is not None and hasattr(conn, "is_healthy") and callable(conn.is_healthy):
+            try:
+                if conn.is_healthy() is False:
+                    return True
+            except Exception:
+                return True
+    return False
+
+
+def _build_input_sizes(columns, rows, column_types):
+    """CLOB/BLOB/TIMESTAMP 컬럼에 대한 Oracle setinputsizes 목록을 생성합니다."""
+    input_sizes = []
+    for i, col in enumerate(columns):
+        col_type = column_types.get(col.upper(), "")
+        if ("CLOB" in col_type or "NCLOB" in col_type) and hasattr(cx_Oracle, "DB_TYPE_CLOB"):
+            input_sizes.append(cx_Oracle.DB_TYPE_CLOB)
+        elif "BLOB" in col_type and hasattr(cx_Oracle, "DB_TYPE_BLOB"):
+            input_sizes.append(cx_Oracle.DB_TYPE_BLOB)
+        elif any(isinstance(r[i], datetime) for r in rows):
+            input_sizes.append(cx_Oracle.TIMESTAMP)
+        else:
+            input_sizes.append(None)
+    return input_sizes
+
 
 def validate_sql_identifier(name):
     """Oracle SQL 식별자(테이블명, 스키마명, 컬럼명) 유효성을 검증합니다."""
@@ -187,28 +233,22 @@ def _load_data_merge(connection, table_name, p_keys, columns, rows, auto_commit=
                     f"WHEN NOT MATCHED THEN INSERT ({cols_str}) VALUES ({vals_str})"
                 )
 
-                input_sizes = []
-                for i, col in enumerate(safe_columns):
-                    col_type = column_types.get(col.upper(), "")
-                    if ("CLOB" in col_type or "NCLOB" in col_type) and hasattr(cx_Oracle, "DB_TYPE_CLOB"):
-                        input_sizes.append(cx_Oracle.DB_TYPE_CLOB)
-                    elif "BLOB" in col_type and hasattr(cx_Oracle, "DB_TYPE_BLOB"):
-                        input_sizes.append(cx_Oracle.DB_TYPE_BLOB)
-                    elif any(isinstance(r[i], datetime) for r in rows):
-                        input_sizes.append(cx_Oracle.TIMESTAMP)
-                    else:
-                        input_sizes.append(None)
+                input_sizes = _build_input_sizes(safe_columns, rows, column_types)
                 cursor.setinputsizes(*input_sizes)
 
                 try:
                     cursor.executemany(merge_sql, rows)
-                except cx_Oracle.Error:
+                except cx_Oracle.Error as batch_err:
+                    if is_connection_error(batch_err, connection):
+                        raise
                     if auto_commit:
                         connection.rollback()
                     for row in rows:
                         try:
                             cursor.execute(merge_sql, row)
                         except Exception as e:
+                            if is_connection_error(e, connection):
+                                raise
                             num_errors += 1
                             logging.error(f"[{table_name}] Merge Error: {e}")
 
@@ -228,18 +268,25 @@ def _load_data_merge(connection, table_name, p_keys, columns, rows, auto_commit=
         sql = f"INSERT INTO {quoted_table} ({quoted_cols}) VALUES ({binds})"
         try:
             with connection.cursor() as cursor:
+                input_sizes = _build_input_sizes(safe_columns, rows, column_types)
+                if hasattr(cursor, "setinputsizes"):
+                    cursor.setinputsizes(*input_sizes)
                 try:
                     cursor.executemany(sql, rows, batcherrors=True)
                     for error in cursor.getbatcherrors():
                         num_errors += 1
                         logging.warning(f"[{table_name}] Batch Insert Error: {error.message}")
-                except cx_Oracle.Error:
+                except cx_Oracle.Error as batch_err:
+                    if is_connection_error(batch_err, connection):
+                        raise
                     if auto_commit:
                         connection.rollback()
                     for row in rows:
                         try:
                             cursor.execute(sql, row)
                         except Exception as row_err:
+                            if is_connection_error(row_err, connection):
+                                raise
                             num_errors += 1
                             logging.error(f"[{table_name}] Insert Error: {row_err}")
             if auto_commit and num_errors < len(rows):
@@ -294,6 +341,13 @@ def migrate(
     quoted_table = get_quoted_table(table_name)
     safe_date_col = validate_sql_identifier(date_column_name)
     safe_hint_col = validate_sql_identifier(hint_index_column) if hint_index_column else None
+    if safe_hint_col and not p_keys:
+        # PK 없는 테이블은 DELETE(날짜 조건만)와 SELECT 범위가 정확히 같아야 합니다.
+        # 힌트 조건을 SELECT에만 붙이면 hint 컬럼이 오래된 행이 삭제만 되고 재적재되지 않아 데이터가 유실됩니다.
+        logging.warning(
+            f"[{table_name}] PK 없는 테이블은 데이터 정합성을 위해 hint_index_column({safe_hint_col}) 조건을 사용하지 않습니다."
+        )
+        safe_hint_col = None
     clean_hint = sanitize_sql_hint(hint)
     hint_clause = f"/*+ {clean_hint} */ " if clean_hint else ""
 
@@ -341,10 +395,16 @@ def migrate(
             if probed:
                 if min_ts is None:
                     if not p_keys:
-                        del_sql = f'DELETE FROM {quoted_table} WHERE "{safe_date_col}" >= :1 AND "{safe_date_col}" < :2'
-                        with target_conn.cursor() as t_cur:
-                            t_cur.execute(del_sql, [start_date, end_date])
-                        target_conn.commit()
+                        if safe_hint_col:
+                            logging.warning(
+                                f"[{table_name}] hint_index_column({safe_hint_col}) 기준 사전 탐색 결과가 비어 있어 "
+                                f"오탐 삭제 방지를 위해 전체 구간 DELETE를 건너뜁니다."
+                            )
+                        else:
+                            del_sql = f'DELETE FROM {quoted_table} WHERE "{safe_date_col}" >= :1 AND "{safe_date_col}" < :2'
+                            with target_conn.cursor() as t_cur:
+                                t_cur.execute(del_sql, [start_date, end_date])
+                            target_conn.commit()
                     logging.info(f"[{table_name}] 구간 내 변경 데이터 없음 (단일 스캔으로 빈 슬라이스 건너뜀)")
                     return {"processed": 0, "errors": 0, "max_ts": end_date}
                 elif p_keys:

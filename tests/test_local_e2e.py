@@ -422,15 +422,26 @@ class LocalE2ETests(unittest.TestCase):
         self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["status"], "failed")
         self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["consecutive_failures"], 1)
 
-        # Cycle 2 & 3 on TB_FAIL -> triggers Circuit Breaker on 3rd failure
+        # Cycle 2 on TB_FAIL -> still temporary failure
         rss.sync_single_table(table_configs[3], now + timedelta(seconds=30), self.source_pool, self.target_pool)
         self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["status"], "failed")
         self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["consecutive_failures"], 2)
 
+        # 3회 실패해도 첫 실패 후 MAX_FAILURE_DURATION_MINUTES가 지나지 않았으면 건너뛰지 않음
+        rss.sync_single_table(table_configs[3], now + timedelta(seconds=45), self.source_pool, self.target_pool)
+        self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["status"], "failed")
+        self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["consecutive_failures"], 3)
+        self.assertIn("분 후 구간 건너뜀 예정", rss.cycle_status["tables"]["TB_FAIL"]["message"])
+        with open(self.last_sync_path, "r") as f:
+            self.assertNotIn("TB_FAIL", json.load(f))
+
+        # 첫 실패가 제한 시간보다 오래전인 것처럼 만들면 다음 실패에서 서킷 브레이커 작동
+        rss.cycle_status["tables"]["TB_FAIL"]["first_failure_mono"] -= (rss.MAX_FAILURE_DURATION_MINUTES * 60 + 1)
         cycle_end_3 = now + timedelta(seconds=60)
         rss.sync_single_table(table_configs[3], cycle_end_3, self.source_pool, self.target_pool)
         self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["status"], "persistent_failure")
         self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["consecutive_failures"], 0)
+        self.assertIsNone(rss.cycle_status["tables"]["TB_FAIL"]["first_failure_mono"])
 
         with open(self.last_sync_path, "r") as f:
             sync_times = json.load(f)
@@ -545,8 +556,9 @@ class LocalE2ETests(unittest.TestCase):
             svc_cfg = json.load(f)
         self.assertEqual(svc_cfg["sync_interval"], 45)
 
-        # 4. Global stop_all -> check service_config.json persistence
-        with urllib.request.urlopen(f"{base_url}/api/global?action=stop_all") as resp:
+        # 4. Global stop_all via POST -> check service_config.json persistence
+        req = urllib.request.Request(f"{base_url}/api/global?action=stop_all", method="POST")
+        with urllib.request.urlopen(req) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(res["success"])
 

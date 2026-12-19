@@ -26,7 +26,7 @@ Oracle DB 간의 실시간 데이터 동기화를 위한 마이그레이션 서�
 1. `.venv` 활성화: `.\.venv\Scripts\activate`
 2. 패키지 설치: `pip install -r requirements.txt`
 3. 서비스 실행: `python realtime_sync_service.py`
-4. 대시보드 확인: 브라우저에서 `dashboard.html` 열기 (또는 `http://localhost:8080` 접속)
+4. 대시보드 확인: 브라우저에서 `dashboard.html` 열기 (또는 `http://127.0.0.1:8081` 접속)
 
 ### 대시보드 제어
 - 각 테이블 행의 **[중지] / [재개]** 버튼을 통해 실시간으로 동기화 여부를 제어할 수 있습니다.

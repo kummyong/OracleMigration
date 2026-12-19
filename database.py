@@ -130,12 +130,12 @@ def get_upsert_keys(connection, table_name):
     if not owner: return []
 
     query = """
-    SELECT cols.column_name, cons.constraint_type
+    SELECT cols.column_name, cons.constraint_type, cons.constraint_name
     FROM all_constraints cons
     JOIN all_cons_columns cols ON cons.owner = cols.owner AND cons.constraint_name = cols.constraint_name
     WHERE cons.owner = :owner AND cons.table_name = :table_name
       AND cons.constraint_type IN ('P', 'U') AND cons.status = 'ENABLED'
-    ORDER BY cons.constraint_type, cols.position
+    ORDER BY cons.constraint_type, cons.constraint_name, cols.position
     """
     try:
         with connection.cursor() as cursor:
@@ -143,8 +143,13 @@ def get_upsert_keys(connection, table_name):
             rows = cursor.fetchall()
             if rows:
                 pk_rows = [r[0] for r in rows if r[1] == 'P']
-                if pk_rows: return pk_rows
-                return [rows[0][0]]
+                if pk_rows:
+                    return pk_rows
+                # PK가 없는 경우 첫 번째 Unique 제약조건의 모든 컬럼을 반환 (복합 UK 지원)
+                first_uk_name = rows[0][2] if len(rows[0]) > 2 else None
+                if first_uk_name is not None:
+                    return [r[0] for r in rows if r[1] == 'U' and r[2] == first_uk_name]
+                return [r[0] for r in rows if r[1] == 'U']
 
         candidate_keywords = ['ID', 'NO', 'CD', 'CODE', 'SEQ', 'NUM', 'KEY']
         candidate_query = """

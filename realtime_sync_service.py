@@ -23,14 +23,16 @@ from config import (
 )
 from dashboard_generator import generate_html_dashboard
 from database import (
-     get_db_connection,
+    get_db_connection,
     get_db_current_time,
     get_session_pool,
     get_upsert_keys,
 )
 from migration_utils import (
+    CONNECTION_ERROR_CODES,
     atomic_write_json,
     get_last_sync_time,
+    is_connection_error,
     migrate,
     update_last_sync_time,
 )
@@ -77,7 +79,8 @@ SYNC_INTERVAL_SECONDS = int(_s_config.get("sync_interval", 30))
 # --- 서비스 상수 설정 --- #
 MAX_WORKERS = 10
 FETCH_SIZE = 10000
-MAX_CONSECUTIVE_FAILURES = 3  # 연속 실패 허용 횟수 (초과 시 서킷 브레이커 작동)
+MAX_CONSECUTIVE_FAILURES = 3  # 연속 실패 최소 횟수 (서킷 브레이커 조건 1)
+MAX_FAILURE_DURATION_MINUTES = 30  # 첫 실패 후 경과 시간 (서킷 브레이커 조건 2, 두 조건 모두 충족 시 구간 건너뜀)
 SAFETY_MARGIN_SECONDS = 60    # 안전 마진 (1분) - 커밋 지연 데이터 누락 방지
 SKIP_SOURCE_VALIDATION = True # 소스 DB 설정 검증 생략 여부 (PK가 None인 테이블만 조회)
 # ------------------------ #
@@ -85,34 +88,40 @@ SKIP_SOURCE_VALIDATION = True # 소스 DB 설정 검증 생략 여부 (PK가 Non
 # 대시보드용 데이터를 담을 공유 딕셔너리
 cycle_status = {"tables": {}}
 
-# 연결 재시도 대상 오류 코드 (oracledb Thin DPY-* 및 구 ODPI-C DPI-*, Oracle 네트워크 오류)
-CONNECTION_ERROR_CODES = (
-    "DPY-1001",
-    "DPY-4011",
-    "DPY-6005",
-    "DPI-1010",
-    "DPI-1080",
-    "ORA-03113",
-    "ORA-03114",
-    "ORA-03135",
-    "ORA-12170",
-    "ORA-12514",
-    "ORA-12541",
-)
-
-
 def _is_connection_error(exc, source_conn=None, target_conn=None):
-    error_str = str(exc)
-    if any(code in error_str for code in CONNECTION_ERROR_CODES):
-        return True
-    for conn in (source_conn, target_conn):
-        if conn is not None and hasattr(conn, "is_healthy") and callable(conn.is_healthy):
-            try:
-                if conn.is_healthy() is False:
-                    return True
-            except Exception:
-                return True
-    return False
+    return is_connection_error(exc, source_conn, target_conn)
+
+
+def _reset_failure(status):
+    """성공 또는 구간 건너뛰기 확정 후 실패 추적 상태를 초기화합니다."""
+    status["consecutive_failures"] = 0
+    status["first_failure_mono"] = None
+
+
+def _register_failure(status, now=None):
+    """실패 1회를 기록하고 (구간 건너뛰기 여부, 남은 분)을 반환합니다.
+
+    건너뛰기는 데이터 영구 누락이므로 '연속 실패 횟수'와 '첫 실패 후 경과 시간'을 모두 충족해야 합니다.
+    경과 시간은 시스템 시계 변경에 영향받지 않는 time.monotonic()으로 잽니다.
+    재시작 시 메모리 상태가 초기화되어 타이머가 다시 시작되는 것은 보수적(안전한) 동작입니다.
+    """
+    now = time.monotonic() if now is None else now
+    failures = status.get("consecutive_failures", 0) + 1
+    status["consecutive_failures"] = failures
+    if status.get("first_failure_mono") is None:
+        status["first_failure_mono"] = now
+    elapsed = now - status["first_failure_mono"]
+    limit_sec = MAX_FAILURE_DURATION_MINUTES * 60
+    should_skip = failures >= MAX_CONSECUTIVE_FAILURES and elapsed >= limit_sec
+    remaining_min = max(0, int((limit_sec - elapsed + 59) // 60))
+    return should_skip, remaining_min
+
+
+def _skip_eta_text(status, remaining_min):
+    failures = status.get("consecutive_failures", 0)
+    if remaining_min > 0:
+        return f"연속 {failures}회 실패, 약 {remaining_min}분 후 구간 건너뜀 예정"
+    return f"연속 {failures}회 실패, {MAX_CONSECUTIVE_FAILURES}회 도달 시 구간 건너뜀 예정"
 
 
 def record_skipped_range(table_name, start_dt, end_dt, error_count, reason):
@@ -295,8 +304,16 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed_path = urlparse(self.path)
         if parsed_path.path.startswith("/api/"):
-            # 하위 호환성을 위해 GET API 호출도 허용
-            self._handle_api_route(parsed_path)
+            self.send_response(405)
+            self.send_header("Allow", "POST")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            body = json.dumps(
+                {"success": False, "message": "Method Not Allowed: use POST"},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if parsed_path.path in ("/", "/dashboard.html"):
@@ -520,16 +537,18 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
                                     if result["processed"] > 0
                                     else "변경 데이터 없음"
                                 ),
-                                "consecutive_failures": 0,
                             }
                         )
+                        _reset_failure(current_status)
                     else:
-                        current_status["consecutive_failures"] += 1
+                        should_record_skip, remaining_min = _register_failure(current_status)
                         failures = current_status["consecutive_failures"]
                         logging.warning(f"[{table_name}] 데이터 처리 중 오류 발생. 연속 실패: {failures}")
 
-                        if failures >= MAX_CONSECUTIVE_FAILURES:
-                            logging.critical(f"[{table_name}] 최대 연속 실패 도달. 해당 구간 건너뜀.")
+                        if should_record_skip:
+                            logging.critical(
+                                f"[{table_name}] 연속 실패 {failures}회 및 {MAX_FAILURE_DURATION_MINUTES}분 경과. 해당 구간 건너뜀."
+                            )
                             update_last_sync_time(table_name, sync_start_time, file_update_lock)
                             current_status.update(
                                 {
@@ -538,20 +557,21 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
                                     "errors": result["errors"],
                                     "message": f"영구 실패: {result['errors']}건 오류. 구간 건너뜀.",
                                     "last_sync_time": sync_start_time.strftime("%Y-%m-%d %H:%M:%S"),
-                                    "consecutive_failures": 0,
                                 }
                             )
-                            should_record_skip = True
+                            _reset_failure(current_status)
                         else:
                             current_status.update(
                                 {
                                     "status": "failed",
                                     "processed": result["processed"],
                                     "errors": result["errors"],
-                                    "message": f"일시적 실패: {result['errors']}건 오류. 재시도 예정.",
+                                    "message": (
+                                        f"일시적 실패: {result['errors']}건 오류. 재시도 예정 "
+                                        f"({_skip_eta_text(current_status, remaining_min)})."
+                                    ),
                                 }
                             )
-                            should_record_skip = False
 
                 if result["errors"] > 0 and should_record_skip:
                     record_skipped_range(
@@ -600,9 +620,42 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
     except Exception as e:
         error_message = f"오류 발생: {str(e)}"
         logging.error(f"[{table_name}] 작업 실패. {error_message}", exc_info=True)
+        is_conn_err = _is_connection_error(e, source_conn, target_conn)
+        should_record_skip = False
         with cycle_status_lock:
-            cycle_status["tables"][table_name].update(
-                {"status": "failed", "message": error_message}
+            current_status = cycle_status["tables"][table_name]
+            if not is_conn_err:
+                should_record_skip, remaining_min = _register_failure(current_status)
+                if should_record_skip:
+                    logging.critical(
+                        f"[{table_name}] 비-연결 예외 연속 실패 및 {MAX_FAILURE_DURATION_MINUTES}분 경과. 해당 구간 건너뜀."
+                    )
+                    update_last_sync_time(table_name, sync_start_time, file_update_lock)
+                    current_status.update(
+                        {
+                            "status": "persistent_failure",
+                            "message": f"영구 실패(예외): {str(e)}. 구간 건너뜀.",
+                            "last_sync_time": sync_start_time.strftime("%Y-%m-%d %H:%M:%S"),
+                        }
+                    )
+                    _reset_failure(current_status)
+                else:
+                    current_status.update(
+                        {
+                            "status": "failed",
+                            "message": f"{error_message} ({_skip_eta_text(current_status, remaining_min)})",
+                        }
+                    )
+            else:
+                # 연결 오류는 실패 횟수에 넣지 않되, 이미 시작된 실패 타이머는 유지합니다.
+                current_status.update({"status": "failed", "message": error_message})
+        if should_record_skip:
+            record_skipped_range(
+                table_name=table_name,
+                start_dt=current_sync_start_date or sync_start_time,
+                end_dt=sync_start_time,
+                error_count=1,
+                reason=f"MAX_CONSECUTIVE_FAILURES_EXCEEDED: {type(e).__name__}",
             )
     finally:
         try:
