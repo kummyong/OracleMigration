@@ -92,6 +92,8 @@ DEFAULT_RECONCILE_INTERVAL_MINUTES = 60
 DEFAULT_RECONCILE_LOOKBACK_HOURS = 3
 # 재조정은 별도 실행기에서 돌려 사이클 장벽(모든 증분 워커 대기)을 막지 않습니다. 원본 부하를 위해 동시 1개.
 RECONCILE_MAX_WORKERS = 1
+# 저장 지점·재조정 시각이 DB 현재 시각보다 이만큼 넘게 미래면 잘못된 값(시각 대체 사고 등)으로 보고 회복합니다.
+CLOCK_TOLERANCE_MINUTES = 5
 SKIP_SOURCE_VALIDATION = True # 소스 DB 설정 검증 생략 여부 (PK가 None인 테이블만 조회)
 # ------------------------ #
 
@@ -203,7 +205,9 @@ def _reconcile_due(table_config, sync_start_time):
         last_rec = datetime.fromisoformat(last_str)
     except ValueError:
         last_rec = None
-    if last_rec is not None and sync_start_time - last_rec < timedelta(minutes=interval_min):
+    if last_rec is not None and last_rec > sync_start_time + timedelta(minutes=CLOCK_TOLERANCE_MINUTES):
+        logging.warning(f"[{table_name}] 재조정 시각({last_rec})이 DB 현재 시각({sync_start_time})보다 미래라 잘못된 값으로 보고 지금 재조정합니다.")
+    elif last_rec is not None and sync_start_time - last_rec < timedelta(minutes=interval_min):
         return False, None
     return True, sync_start_time - timedelta(hours=lookback_h)
 
@@ -600,6 +604,12 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
     start_op_time = time.monotonic()
 
     last_sync = get_last_sync_time(table_name, file_update_lock, reference_now=sync_start_time)
+    if last_sync > sync_start_time + timedelta(minutes=CLOCK_TOLERANCE_MINUTES):
+        logging.warning(
+            f"[{table_name}] 저장 지점({last_sync})이 DB 현재 시각({sync_start_time})보다 미래라 잘못된 값으로 보고, "
+            f"기록이 없을 때처럼 3일 전부터 다시 읽습니다."
+        )
+        last_sync = sync_start_time - timedelta(days=3)  # get_last_sync_time 기본값과 같음
 
     logging.info(f"[{table_name}] Worker 시작 - 초기 상태 설정 중")
     with cycle_status_lock:
@@ -973,7 +983,17 @@ def main_service_loop():
                     current_interval = SYNC_INTERVAL_SECONDS
 
                 # Source DB 서버 시각 기준으로 사이클 종료 시각 결정 (Clock Skew 방지)
-                cycle_start_time = get_db_current_time(source_pool) if is_running else datetime.now()
+                # 조회에 실패하면 로컬 시각으로 대체하지 않고 이번 회차를 건너뜁니다 (시간대가 다르면 저장 지점이 미래로 가 데이터가 누락됨).
+                if is_running:
+                    cycle_start_time = get_db_current_time(source_pool, fallback=False)
+                    if cycle_start_time is None:
+                        logging.warning(f"원본 DB 시각을 읽지 못해 이번 회차를 건너뜁니다. {current_interval}초 뒤 다시 시도합니다.")
+                        wakeup_event.wait(timeout=current_interval)
+                        wakeup_event.clear()
+                        continue
+                else:
+                    cycle_start_time = datetime.now()
+                cycle_start_mono = time.monotonic()
                 logging.info(
                     f"--- 동기화 사이클 체크: {cycle_start_time.isoformat()} (활성 스레드: {threading.active_count()}) ---"
                 )
@@ -1035,8 +1055,7 @@ def main_service_loop():
                     concurrent.futures.wait(futures)
                     break
 
-                cycle_end_time = get_db_current_time(source_pool)
-                cycle_duration = max((cycle_end_time - cycle_start_time).total_seconds(), 0.0)
+                cycle_duration = max(time.monotonic() - cycle_start_mono, 0.0)
 
                 with cycle_status_lock:
                     cycle_status["cycle_duration"] = cycle_duration

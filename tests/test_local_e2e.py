@@ -857,6 +857,103 @@ class LocalE2ETests(unittest.TestCase):
         self.assertNotIn("재조정 실패", info["message"])
         self.assertNotIn("last_reconcile", info)
 
+    def test_db_time_without_fallback_returns_none_on_failure(self):
+        class BrokenPool:
+            def acquire(self):
+                raise FakeOracleError("DPY-6005: cannot connect")
+
+        self.assertIsNone(db.get_db_current_time(BrokenPool(), fallback=False))
+        self.assertIsNone(db.get_db_current_time(None, fallback=False))
+        self.assertIsInstance(db.get_db_current_time(BrokenPool()), datetime)  # 기본값은 예전처럼 로컬 시각
+
+    def test_main_loop_skips_cycle_when_db_time_unavailable(self):
+        """DB 시각을 못 읽으면 로컬 시각(시간대가 다를 수 있음)으로 대체하지 않고 회차를 건너뛰어야 함."""
+        now = datetime.now().replace(microsecond=0) - timedelta(hours=9)  # DB가 이 컴퓨터보다 9시간 늦은 상황
+        self.source_store.create_table("TB_A", ["ID", "D"], pks=["ID"], rows=[])
+        self.target_store.create_table("TB_A", ["ID", "D"], pks=["ID"], rows=[])
+        mu.update_last_sync_time("TB_A", now - timedelta(minutes=1), rss.file_update_lock)
+        with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
+            json.dump([{"table_name": "TB_A", "enabled": True, "primary_keys": ["ID"], "date_column": "D",
+                        "reconcile_interval_minutes": 0}], f)
+
+        class DummyServer:
+            def serve_forever(self): pass
+            def shutdown(self): pass
+            def server_close(self): pass
+
+        pools = iter([self.source_pool, self.target_pool])
+        db_ok = threading.Event()
+        time_calls, sync_times = [], []
+        saved = {k: getattr(rss, k) for k in ("sync_single_table", "get_session_pool", "get_db_current_time", "start_api_server")}
+        orig_sync = rss.sync_single_table
+
+        def fake_db_time(*a, **k):
+            fallback = k.get("fallback", True)
+            time_calls.append(fallback)
+            if db_ok.is_set():
+                return now
+            return datetime.now() if fallback else None  # 실패 시 예전 동작은 로컬 시각 대체
+
+        def recording_sync(cfg, start, *a):
+            sync_times.append(start)
+            return orig_sync(cfg, start, *a)
+
+        rss.get_db_current_time, rss.sync_single_table = fake_db_time, recording_sync
+        rss.get_session_pool = lambda *a, **k: next(pools)
+        rss.start_api_server = lambda port=8081: DummyServer()
+        rss.SYNC_INTERVAL_SECONDS = 0
+        loop = threading.Thread(target=rss.main_service_loop, daemon=True)
+        try:
+            loop.start()
+            deadline = time.monotonic() + 2
+            while len(time_calls) < 5 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertGreaterEqual(len(time_calls), 5)
+            self.assertEqual(sync_times, [])  # DB 시각을 못 읽는 동안은 동기화하지 않음
+            db_ok.set()
+            deadline = time.monotonic() + 2
+            while not sync_times and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(sync_times[0], now)  # 회복 후 첫 회차는 DB 시각 기준
+        finally:
+            db_ok.set()
+            rss.shutdown_event.set()
+            rss.wakeup_event.set()
+            loop.join(5)
+            for k, v in saved.items():
+                setattr(rss, k, v)
+        self.assertFalse(loop.is_alive())
+        self.assertNotIn(True, time_calls)  # 로컬 시각 대체를 허용하는 호출이 한 번도 없음
+        self.assertLessEqual(mu.get_last_sync_time("TB_A", rss.file_update_lock), now)  # 저장 지점이 DB 시각을 넘지 않음
+
+    def test_e2e_future_checkpoint_is_recovered(self):
+        now = datetime.now().replace(microsecond=0)
+        self.source_store.create_table("TB_Q", ["ID", "D"], pks=["ID"], rows=[{"ID": 1, "D": now - timedelta(minutes=10)}])
+        self.target_store.create_table("TB_Q", ["ID", "D"], pks=["ID"], rows=[])
+        mu.update_last_sync_time("TB_Q", now + timedelta(hours=9), rss.file_update_lock)  # 시각 대체 사고로 미래가 된 저장 지점
+        cfg = {"table_name": "TB_Q", "enabled": True, "primary_keys": ["ID"], "date_column": "D", "reconcile_interval_minutes": 0}
+        rss.cycle_status = {"tables": {"TB_Q": {"status": "pending", "message": "대기", "enabled": True, "consecutive_failures": 0}}}
+        rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        self.assertEqual([r["ID"] for r in self.target_store.get_rows("TB_Q")], [1])
+        self.assertLessEqual(mu.get_last_sync_time("TB_Q", rss.file_update_lock), now)
+
+    def test_reconcile_due_when_saved_time_is_in_future(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = {"table_name": "TB_R", "primary_keys": ["ID"], "date_column": "D"}  # 기본 주기 60분, 조회 3시간
+        cases = (
+            (now + timedelta(hours=9), True),     # 허용 범위(5분)를 넘는 미래 -> 잘못된 값, 지금 재조정
+            (now + timedelta(minutes=2), False),  # 작은 시계 오차는 허용
+            (now - timedelta(minutes=10), False),
+            (now - timedelta(minutes=61), True),
+        )
+        for saved_time, expected in cases:
+            with open(self.reconcile_path, "w", encoding="utf-8") as f:
+                json.dump({"TB_R": saved_time.isoformat()}, f)
+            due, rec_start = rss._reconcile_due(cfg, now)
+            self.assertEqual(due, expected, saved_time)
+            if due:
+                self.assertEqual(rec_start, now - timedelta(hours=3))
+
     def test_reconcile_drops_only_unhealthy_connection(self):
         now = datetime.now().replace(microsecond=0)
         cfg = self._setup_late_commit_table(now, pks=["ID"])

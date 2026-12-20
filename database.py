@@ -73,10 +73,10 @@ def get_session_pool(config, min_conn=1, max_conn=10):
         logging.error(f"세션 풀 생성 중 오류 발생: {e}")
         raise
 
-def get_db_current_time(pool_or_conn=None):
-    """Oracle DB 서버의 현재 시각(naive TIMESTAMP)을 조회합니다. 실패 시 로컬 시각으로 폴백합니다."""
+def get_db_current_time(pool_or_conn=None, fallback=True):
+    """Oracle DB 서버의 현재 시각(naive TIMESTAMP)을 조회합니다. 실패 시 fallback=True면 로컬 시각, False면 None을 반환합니다."""
     if pool_or_conn is None:
-        return datetime.now()
+        return datetime.now() if fallback else None
 
     conn = None
     acquired_from_pool = False
@@ -93,14 +93,14 @@ def get_db_current_time(pool_or_conn=None):
             if row and isinstance(row[0], datetime):
                 return row[0].replace(tzinfo=None)
     except Exception as e:
-        logging.warning(f"DB 서버 시각 조회 실패 (로컬 시각으로 대체): {e}")
+        logging.warning(f"DB 서버 시각 조회 실패 ({'로컬 시각으로 대체' if fallback else '대체하지 않음'}): {e}")
     finally:
         if acquired_from_pool and conn is not None:
             try:
                 pool_or_conn.release(conn)
             except Exception:
                 pass
-    return datetime.now()
+    return datetime.now() if fallback else None
 
 def _get_db_user(connection):
     """안전하게 DB 사용자명을 가져옵니다. (connection.username이 None인 경우 대비)"""
