@@ -333,7 +333,7 @@ def migrate(
     index_scan_gap_minutes=0,
     hint=None,
 ):
-    logging.info(f"[{table_name}] Migration start: {start_date} -> {end_date}")
+    logging.debug(f"[{table_name}] Migration start: {start_date} -> {end_date}")
     total_rows = 0
     total_err = 0
     max_data_ts = None
@@ -400,11 +400,11 @@ def migrate(
                         with target_conn.cursor() as t_cur:
                             t_cur.execute(del_sql, [start_date, end_date])
                         target_conn.commit()
-                    logging.info(f"[{table_name}] 구간 내 변경 데이터 없음 (단일 스캔으로 빈 슬라이스 건너뜀)")
+                    logging.debug(f"[{table_name}] 구간 내 변경 데이터 없음 (단일 스캔으로 빈 슬라이스 건너뜀)")
                     return {"processed": 0, "errors": 0, "max_ts": end_date}
                 elif p_keys:
                     if min_ts > current_start:
-                        logging.info(f"[{table_name}] 앞선 빈 구간 건너뜀: {current_start} -> {min_ts}")
+                        logging.debug(f"[{table_name}] 앞선 빈 구간 건너뜀: {current_start} -> {min_ts}")
                         current_start = min_ts
                     if max_ts and max_ts + timedelta(seconds=1) < effective_end:
                         effective_end = max_ts + timedelta(seconds=1)
@@ -414,7 +414,7 @@ def migrate(
     # 3. 시간 쪼개기 루프 시작
     while current_start < effective_end:
         current_slice_end = min(current_start + slice_delta, effective_end)
-        logging.info(f"[{table_name}] Processing Slice: {current_start} ~ {current_slice_end}")
+        logging.debug(f"[{table_name}] Processing Slice: {current_start} ~ {current_slice_end}")
 
         # [PK가 없는 경우] 중복 방지를 위한 'Delete-then-Insert' 전략 적용 (슬라이스 단위 단일 트랜잭션)
         if not p_keys:
@@ -424,7 +424,7 @@ def migrate(
                     t_cur.execute(del_sql, [current_start, current_slice_end])
                     deleted_rows = t_cur.rowcount
                 if deleted_rows > 0:
-                    logging.info(f"[{table_name}] PK 없음: 중복 방지를 위해 기존 구간 데이터 삭제 예약 ({deleted_rows}건)")
+                    logging.debug(f"[{table_name}] PK 없음: 중복 방지를 위해 기존 구간 데이터 삭제 예약 ({deleted_rows}건)")
             except Exception as e:
                 logging.error(f"[{table_name}] 구간 삭제 실패 (INSERT 모드 중단): {e}")
                 target_conn.rollback()
@@ -499,7 +499,7 @@ def migrate(
                     current_fetchsize = int(max(min(next_fetchsize, 100000), 100))
                     s_cur.arraysize = min(current_fetchsize, 20000)
 
-                    logging.info(f"[{table_name}] 처리 속도: {rows_per_sec:.1f} row/s, 다음 Fetch Size: {current_fetchsize}")
+                    logging.debug(f"[{table_name}] 처리 속도: {rows_per_sec:.1f} row/s, 다음 Fetch Size: {current_fetchsize}")
 
                     # 청크 단위 UI 진행률 업데이트 (슬라이스 완료 아님)
                     if update_callback:

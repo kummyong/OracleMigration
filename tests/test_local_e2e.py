@@ -1,6 +1,7 @@
 import concurrent.futures
 import copy
 import json
+import logging
 import os
 import re
 import tempfile
@@ -11,6 +12,7 @@ import urllib.request
 import zlib
 from datetime import datetime, timedelta
 from http.server import HTTPServer
+from unittest import mock
 
 import database as db
 import migration_utils as mu
@@ -953,6 +955,52 @@ class LocalE2ETests(unittest.TestCase):
             self.assertEqual(due, expected, saved_time)
             if due:
                 self.assertEqual(rec_start, now - timedelta(hours=3))
+
+    def _setup_log_table(self, now, rows):
+        self.source_store.create_table("TB_LOGCHK", ["ID", "D"], pks=["ID"], rows=rows)
+        self.target_store.create_table("TB_LOGCHK", ["ID", "D"], pks=["ID"], rows=list(rows))
+        mu.update_last_sync_time("TB_LOGCHK", now - timedelta(minutes=1), rss.file_update_lock)
+        rss.cycle_status = {"tables": {"TB_LOGCHK": {"status": "pending", "message": "대기", "enabled": True, "consecutive_failures": 0}}}
+        return {"table_name": "TB_LOGCHK", "enabled": True, "primary_keys": ["ID"], "date_column": "D", "reconcile_interval_minutes": 0}
+
+    def test_quiet_table_cycle_writes_no_info_log(self):
+        """변경 없는 테이블의 한 회차는 INFO 로그를 한 줄도 남기지 않아야 함 (일상 기록은 DEBUG)."""
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_log_table(now, [{"ID": 1, "D": now - timedelta(days=1)}])
+        with self.assertNoLogs(level="INFO"):
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        self.assertEqual(rss.cycle_status["tables"]["TB_LOGCHK"]["status"], "no_data")
+
+    def test_changed_table_cycle_writes_one_info_summary(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_log_table(now, [])
+        self.source_store.create_table("TB_LOGCHK", ["ID", "D"], pks=["ID"], rows=[{"ID": 7, "D": now - timedelta(seconds=30)}])
+        with self.assertLogs(level="DEBUG") as cm:
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        info = [r.getMessage() for r in cm.records if r.levelno >= logging.INFO]
+        self.assertEqual(len(info), 1, info)
+        self.assertIn("[TB_LOGCHK] 동기화 완료: 1건 처리, 새 저장 지점", info[0])
+        self.assertTrue(any("Processing Slice" in r.getMessage() for r in cm.records if r.levelno == logging.DEBUG))
+
+    def test_log_level_from_environment(self):
+        root = logging.getLogger()
+        saved_handlers, saved_level = list(root.handlers), root.level
+        saved_dir = rss.SCRIPT_DIR
+        rss.SCRIPT_DIR = self.temp_dir.name  # 로그 파일은 임시 폴더에만 만듦
+        try:
+            for env, expected in (({"SYNC_LOG_LEVEL": "debug"}, logging.DEBUG), ({"SYNC_LOG_LEVEL": "WARNING"}, logging.WARNING),
+                                  ({"SYNC_LOG_LEVEL": "nonsense"}, logging.INFO), ({}, logging.INFO)):
+                with mock.patch.dict(os.environ, env, clear=False):
+                    if not env:
+                        os.environ.pop("SYNC_LOG_LEVEL", None)
+                    rss.setup_logging()
+                    self.assertEqual(root.level, expected, env)
+                    for h in list(root.handlers):
+                        h.close()
+        finally:
+            rss.SCRIPT_DIR = saved_dir
+            root.handlers[:] = saved_handlers
+            root.setLevel(saved_level)
 
     def test_reconcile_drops_only_unhealthy_connection(self):
         now = datetime.now().replace(microsecond=0)

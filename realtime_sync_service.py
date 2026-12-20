@@ -339,7 +339,8 @@ def setup_logging():
     log_format = "%(asctime)s - %(levelname)s - [%(threadName)s] - %(message)s"
 
     root_logger = logging.getLogger()
-    root_logger.setLevel(logging.INFO)
+    sync_log_level = os.environ.get("SYNC_LOG_LEVEL", "INFO").upper()
+    root_logger.setLevel(getattr(logging, sync_log_level) if sync_log_level in {"DEBUG", "INFO", "WARNING", "ERROR"} else logging.INFO)
 
     if root_logger.hasHandlers():
         root_logger.handlers.clear()
@@ -611,7 +612,7 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
         )
         last_sync = sync_start_time - timedelta(days=3)  # get_last_sync_time 기본값과 같음
 
-    logging.info(f"[{table_name}] Worker 시작 - 초기 상태 설정 중")
+    logging.debug(f"[{table_name}] Worker 시작 - 초기 상태 설정 중")
     with cycle_status_lock:
         current_status = cycle_status["tables"][table_name]
         current_status.update(
@@ -629,14 +630,14 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
     current_sync_start_date = None
 
     try:
-        logging.info(f"[{table_name}] Previous sync time: {last_sync.isoformat()}")
+        logging.debug(f"[{table_name}] Previous sync time: {last_sync.isoformat()}")
         safety_margin = _cfg_number(table_config, "safety_margin_seconds", SAFETY_MARGIN_SECONDS)
         start_date = last_sync - timedelta(seconds=safety_margin)
-        logging.info(
+        logging.debug(
             f"[{table_name}] 안전 마진 {safety_margin}초 적용: "
             f"{last_sync.isoformat()}부터가 아닌 {start_date.isoformat()}부터 스캔합니다."
         )
-        logging.info(f"[{table_name}] Current cycle window end: {sync_start_time.isoformat()}")
+        logging.debug(f"[{table_name}] Current cycle window end: {sync_start_time.isoformat()}")
 
         current_sync_start_date = start_date
 
@@ -644,19 +645,19 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
             try:
                 if not source_conn:
                     if source_pool:
-                        logging.info(f"[{table_name}] Source DB 연결 획득 시도... (Retry: {retry_count})")
+                        logging.debug(f"[{table_name}] Source DB 연결 획득 시도... (Retry: {retry_count})")
                         source_conn = acquire_connection_with_retry(source_pool, "Source")
                     else:
                         source_conn = get_db_connection(SOURCE_DB_CONFIG)
 
                 if not target_conn:
                     if target_pool:
-                        logging.info(f"[{table_name}] Target DB 연결 획득 시도... (Retry: {retry_count})")
+                        logging.debug(f"[{table_name}] Target DB 연결 획득 시도... (Retry: {retry_count})")
                         target_conn = acquire_connection_with_retry(target_pool, "Target")
                     else:
                         target_conn = get_db_connection(TARGET_DB_CONFIG)
 
-                logging.info(f"[{table_name}] DB 연결 획득 완료. 마이그레이션 시작 (Start: {current_sync_start_date})...")
+                logging.debug(f"[{table_name}] DB 연결 획득 완료. 마이그레이션 시작 (Start: {current_sync_start_date})...")
 
                 def _sync_progress_callback(progress_info):
                     nonlocal current_sync_start_date
@@ -704,7 +705,7 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
 
                         current_status["last_sync_time"] = new_last_sync_time.strftime("%Y-%m-%d %H:%M:%S")
                         update_last_sync_time(table_name, new_last_sync_time, file_update_lock)
-                        logging.info(f"[{table_name}] New sync time saved: {new_last_sync_time.isoformat()}")
+                        logging.log(logging.INFO if result["processed"] >= 1 else logging.DEBUG, f"[{table_name}] 동기화 완료: {result['processed']}건 처리, 새 저장 지점 {new_last_sync_time.isoformat()}")
 
                         current_status.update(
                             {
@@ -854,7 +855,7 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
         with cycle_status_lock:
             cycle_status["tables"][table_name]["duration"] = duration
 
-        logging.info(f"[{table_name}] 테이블 작업 종료.")
+        logging.debug(f"[{table_name}] 테이블 작업 종료.")
 
     # 증분 동기화가 정상일 때만 주기적 재조정 스캔 (늦게 커밋된 데이터 보정)
     with cycle_status_lock:
@@ -994,7 +995,7 @@ def main_service_loop():
                 else:
                     cycle_start_time = datetime.now()
                 cycle_start_mono = time.monotonic()
-                logging.info(
+                logging.debug(
                     f"--- 동기화 사이클 체크: {cycle_start_time.isoformat()} (활성 스레드: {threading.active_count()}) ---"
                 )
 
@@ -1002,7 +1003,7 @@ def main_service_loop():
                     with cycle_status_lock:
                         cycle_status["last_updated"] = cycle_start_time.strftime("%Y-%m-%d %H:%M:%S")
                         status_copy = copy.deepcopy(cycle_status)
-                    logging.info("--- 서비스 중지 상태: 이벤트 또는 다음 주기까지 대기합니다. ---")
+                    logging.debug("--- 서비스 중지 상태: 이벤트 또는 다음 주기까지 대기합니다. ---")
                     generate_html_dashboard(status_copy, current_interval, DASHBOARD_ABS_PATH, is_running)
                     wakeup_event.wait(timeout=current_interval)
                     wakeup_event.clear()
@@ -1016,9 +1017,9 @@ def main_service_loop():
                     for config in enriched_configs:
                         t_name = config["table_name"]
                         if not cycle_status["tables"][t_name].get("enabled", True):
-                            logging.info(f"[{t_name}] 중지 상태이므로 이번 사이클에서 제외합니다.")
+                            logging.debug(f"[{t_name}] 중지 상태이므로 이번 사이클에서 제외합니다.")
                         elif t_name in _reconcile_in_flight:
-                            logging.info(f"[{t_name}] 재조정 대기/실행 중이므로 이번 사이클 증분을 건너뜁니다.")
+                            logging.debug(f"[{t_name}] 재조정 대기/실행 중이므로 이번 사이클 증분을 건너뜁니다.")
                         else:
                             cycle_status["tables"][t_name].update(
                                 {"status": "in_progress", "message": "작업 시작 중..."}
@@ -1073,7 +1074,7 @@ def main_service_loop():
 
                 generate_html_dashboard(status_copy, cur_interval, DASHBOARD_ABS_PATH, cur_running)
 
-                logging.info(f"사이클 완료. 다음 사이클까지 최대 {cur_interval}초 대기합니다.")
+                logging.info(f"사이클 완료 (소요 {cycle_duration:.1f}초, 갱신 테이블 {updated_tables_count}개). 다음 사이클까지 최대 {cur_interval}초 대기합니다.")
                 wakeup_event.wait(timeout=cur_interval)
                 wakeup_event.clear()
     finally:
