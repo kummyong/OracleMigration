@@ -157,7 +157,7 @@ API에는 비밀번호나 키가 없습니다. 같은 PC에서만 열리는 것�
 
 ## 7. 시험
 
-가짜 DB 시험은 오라클 없이 실행합니다. 모두 `64`개입니다.
+가짜 DB 시험은 오라클 없이 실행합니다. 모두 `69`개입니다.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_migration_utils tests.test_local_e2e tests.repro_issue_fix_test
@@ -180,9 +180,9 @@ docker compose -f dev_tools/docker-compose.yml up -d
 - 운영 모드(`SYNC_ENV`)의 접속 정보 확인과 대시보드 API 보호(헤더와 호스트 이름 확인)를 추가했습니다.
 - 건너뛴 구간을 다시 처리하는 도구(`reprocess_skipped.py`)를 추가했습니다.
 - `SYNC_ENV`에 알 수 없는 값(오타 등)이 들어오면 경고를 남기게 했습니다.
+- `sync_single_table` 함수(`320`줄)를 동작은 그대로 두고 작은 함수 `7`개로 나눴습니다(저장 지점 읽기, 연결 얻기·버리기·돌려주기, 결과 반영, 예외 처리, 재조정 제출). 본문은 `115`줄이 됐습니다.
 
 ## 9. 남은 과제
 
-- `realtime_sync_service.py`의 `sync_single_table` 함수(`300`줄 넘음) 나누기
 - 적재 묶음 크기 자동 조절이 구간마다 처음 값으로 돌아가 거의 조절되지 않는 문제
 - 다른 PC에서 대시보드를 써야 하면 API 키 인증 추가

@@ -1421,6 +1421,110 @@ class LocalE2ETests(unittest.TestCase):
         self.assertIn("다시 처리하지 못했습니다: DPY-6005", out)
         self.assertEqual(self._target_ids(), [])
 
+    # --- sync_single_table 나누기 전 동작 고정용 시험 ---
+    def _setup_plain_table(self, now):
+        self.source_store.create_table("TB_P", ["ID", "D"], pks=["ID"], rows=[{"ID": 1, "D": now - timedelta(seconds=30)}])
+        self.target_store.create_table("TB_P", ["ID", "D"], pks=["ID"], rows=[])
+        mu.update_last_sync_time("TB_P", now - timedelta(minutes=1), rss.file_update_lock)
+        rss.cycle_status = {"tables": {"TB_P": {"status": "pending", "message": "대기", "enabled": True, "consecutive_failures": 0}}}
+        return {"table_name": "TB_P", "enabled": True, "primary_keys": ["ID"], "date_column": "D", "reconcile_interval_minutes": 0}
+
+    def test_sync_connection_error_retries_then_stops_without_counting_failure(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_plain_table(now)
+        before = mu.get_last_sync_time("TB_P", rss.file_update_lock)
+        calls, drops, sleeps = [], [], []
+
+        def conn_lost(**kw):
+            calls.append(kw["start_date"])
+            raise RuntimeError("DPY-4011: the database or network closed the connection")
+
+        self.source_pool.drop = lambda c: drops.append("source")
+        self.target_pool.drop = lambda c: drops.append("target")
+        with mock.patch.object(rss, "migrate", conn_lost), mock.patch.object(rss.time, "sleep", lambda sec: sleeps.append(sec)):
+            with self.assertLogs(level="ERROR"):
+                rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        info = rss.cycle_status["tables"]["TB_P"]
+        self.assertEqual(len(calls), 4)  # 처음 1회 + 재시도 3회
+        self.assertEqual(sleeps, [5, 5, 5])
+        self.assertEqual(drops, ["source", "target"] * 4)  # 연결 오류마다 두 연결을 버림
+        self.assertEqual(info["status"], "failed")
+        self.assertTrue(info["message"].startswith("오류 발생: DPY-4011"), info["message"])
+        self.assertEqual(info["consecutive_failures"], 0)  # 연결 오류는 실패 횟수에 넣지 않음
+        self.assertEqual(mu.get_last_sync_time("TB_P", rss.file_update_lock), before)
+        self.assertIn("duration", info)
+
+    def test_sync_first_non_connection_exception_marks_failed_and_counts(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_plain_table(now)
+        before = mu.get_last_sync_time("TB_P", rss.file_update_lock)
+
+        def broken(**kw):
+            raise ValueError("schema mismatch")
+
+        with mock.patch.object(rss, "migrate", broken):
+            with self.assertLogs(level="ERROR"):
+                rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        info = rss.cycle_status["tables"]["TB_P"]
+        self.assertEqual(info["status"], "failed")
+        self.assertEqual(info["consecutive_failures"], 1)
+        self.assertEqual(info["message"], f"오류 발생: schema mismatch (연속 1회 실패, 약 {rss.MAX_FAILURE_DURATION_MINUTES}분 후 구간 건너뜀 예정)")
+        self.assertIsNotNone(info["first_failure_mono"])
+        self.assertEqual(mu.get_last_sync_time("TB_P", rss.file_update_lock), before)
+        self.assertFalse(os.path.exists(self.skipped_ranges_path))
+
+    def test_sync_without_pools_opens_and_closes_direct_connections(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_plain_table(now)
+        opened, closed = [], []
+
+        def direct(db_config):
+            store = self.source_store if db_config is rss.SOURCE_DB_CONFIG else self.target_store
+            conn = FakeConnection(store)
+            label = "source" if store is self.source_store else "target"
+            opened.append(label)
+            conn.close = lambda: closed.append(label)
+            return conn
+
+        with mock.patch.object(rss, "get_db_connection", direct):
+            rss.sync_single_table(cfg, now)
+        self.assertEqual(opened, ["source", "target"])
+        self.assertEqual(sorted(closed), ["source", "target"])
+        self.assertEqual(rss.cycle_status["tables"]["TB_P"]["status"], "success")
+        self.assertEqual([r["ID"] for r in self.target_store.get_rows("TB_P")], [1])
+
+    def test_sync_connection_release_error_is_only_logged(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_plain_table(now)
+
+        def bad_release(conn):
+            raise RuntimeError("release failed")
+
+        self.source_pool.release = bad_release
+        with self.assertLogs(level="WARNING") as logs:
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        self.assertTrue(any("연결 해제 중 오류 (무시됨): release failed" in line for line in logs.output))
+        info = rss.cycle_status["tables"]["TB_P"]
+        self.assertEqual(info["status"], "success")
+        self.assertIn("duration", info)
+
+    def test_reconcile_submit_after_executor_shutdown_restores_status(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:
+            json.dump({"TB_LATE": (now - timedelta(hours=2)).isoformat()}, f)
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        executor.shutdown(wait=True)
+        rss.RECONCILE_EXECUTOR = executor
+        try:
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        finally:
+            rss.RECONCILE_EXECUTOR = None
+        info = rss.cycle_status["tables"]["TB_LATE"]
+        self.assertEqual((info["status"], info["message"]), ("no_data", "변경 데이터 없음"))
+        self.assertEqual(rss._reconcile_in_flight, set())
+        self.assertEqual(self.target_store.get_rows("TB_LATE"), [])
+
     def test_reconcile_drops_only_unhealthy_connection(self):
         now = datetime.now().replace(microsecond=0)
         cfg = self._setup_late_commit_table(now, pks=["ID"])

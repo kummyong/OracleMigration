@@ -693,11 +693,8 @@ def acquire_connection_with_retry(pool, db_label, max_retries=3):
     raise last_exception
 
 
-def sync_single_table(table_config, sync_start_time, source_pool=None, target_pool=None):
-    """단일 테이블 동기화 작업을 수행하고 대시보드용 상태를 업데이트합니다."""
-    table_name = table_config["table_name"]
-    start_op_time = time.monotonic()
-
+def _load_checkpoint(table_name, sync_start_time):
+    """저장 지점을 읽고, DB 현재 시각보다 너무 미래면 3일 전으로 되돌립니다."""
     last_sync = get_last_sync_time(table_name, file_update_lock, reference_now=sync_start_time)
     if last_sync > sync_start_time + timedelta(minutes=CLOCK_TOLERANCE_MINUTES):
         logging.warning(
@@ -705,243 +702,159 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
             f"기록이 없을 때처럼 3일 전부터 다시 읽습니다."
         )
         last_sync = sync_start_time - timedelta(days=3)  # get_last_sync_time 기본값과 같음
+    return last_sync
 
-    logging.debug(f"[{table_name}] Worker 시작 - 초기 상태 설정 중")
+
+def _acquire_connection(table_name, pool, db_config, label, retry_count):
+    """풀이 있으면 풀에서, 없으면 직접 DB 연결을 얻습니다."""
+    if pool:
+        logging.debug(f"[{table_name}] {label} DB 연결 획득 시도... (Retry: {retry_count})")
+        return acquire_connection_with_retry(pool, label)
+    return get_db_connection(db_config)
+
+
+def _drop_connections(source_pool, source_conn, target_pool, target_conn):
+    """연결 오류가 난 연결을 버립니다(풀이면 drop, 아니면 close). 오류는 무시합니다."""
+    try:
+        if source_pool and source_conn:
+            source_pool.drop(source_conn)
+        elif source_conn:
+            source_conn.close()
+    except Exception:
+        pass
+    try:
+        if target_pool and target_conn:
+            target_pool.drop(target_conn)
+        elif target_conn:
+            target_conn.close()
+    except Exception:
+        pass
+
+
+def _release_connections(table_name, source_pool, source_conn, target_pool, target_conn):
+    """작업이 끝난 연결을 돌려줍니다(풀이면 release, 아니면 close). 오류는 경고만 남깁니다."""
+    try:
+        if source_pool and source_conn:
+            source_pool.release(source_conn)
+        elif source_conn:
+            source_conn.close()
+
+        if target_pool and target_conn:
+            target_pool.release(target_conn)
+        elif target_conn:
+            target_conn.close()
+    except Exception as e:
+        logging.warning(f"[{table_name}] 연결 해제 중 오류 (무시됨): {e}")
+
+
+def _finish_incremental(table_name, result, last_sync, start_date, sync_start_time):
+    """증분 결과로 저장 지점과 상태를 갱신하고, 건너뛸 조건이면 구간을 건너뜁니다."""
     with cycle_status_lock:
         current_status = cycle_status["tables"][table_name]
-        current_status.update(
-            {
-                "status": "in_progress",
-                "message": "작업 시작",
-                "last_sync_time": last_sync.strftime("%Y-%m-%d %H:%M:%S"),
-                "consecutive_failures": current_status.get("consecutive_failures", 0),
-            }
-        )
 
-    source_conn, target_conn = None, None
-    max_retries = 3
-    retry_count = 0
-    current_sync_start_date = None
+        if result["errors"] == 0:
+            # 안전 마진 재스캔으로 인해 과거 행만 조회된 경우(max_ts <= last_sync) 윈도우 종료 시각으로 전진시켜 무한 재스캔 방지
+            if result["max_ts"] <= last_sync:
+                new_last_sync_time = max(last_sync, sync_start_time)
+            else:
+                new_last_sync_time = result["max_ts"]
 
-    try:
-        logging.debug(f"[{table_name}] Previous sync time: {last_sync.isoformat()}")
-        safety_margin = _cfg_number(table_config, "safety_margin_seconds", SAFETY_MARGIN_SECONDS)
-        start_date = last_sync - timedelta(seconds=safety_margin)
-        logging.debug(
-            f"[{table_name}] 안전 마진 {safety_margin}초 적용: "
-            f"{last_sync.isoformat()}부터가 아닌 {start_date.isoformat()}부터 스캔합니다."
-        )
-        logging.debug(f"[{table_name}] Current cycle window end: {sync_start_time.isoformat()}")
+            current_status["last_sync_time"] = new_last_sync_time.strftime("%Y-%m-%d %H:%M:%S")
+            update_last_sync_time(table_name, new_last_sync_time, file_update_lock)
+            logging.log(logging.INFO if result["processed"] >= 1 else logging.DEBUG, f"[{table_name}] 동기화 완료: {result['processed']}건 처리, 새 저장 지점 {new_last_sync_time.isoformat()}")
 
-        current_sync_start_date = start_date
+            current_status.update(
+                {
+                    "status": "success" if result["processed"] > 0 else "no_data",
+                    "processed": result["processed"],
+                    "errors": 0,
+                    "message": (
+                        f"성공 (처리: {result['processed']})"
+                        if result["processed"] > 0
+                        else "변경 데이터 없음"
+                    ),
+                }
+            )
+            _reset_failure(current_status)
+        else:
+            should_record_skip, remaining_min = _register_failure(current_status)
+            failures = current_status["consecutive_failures"]
+            logging.warning(f"[{table_name}] 데이터 처리 중 오류 발생. 연속 실패: {failures}")
 
-        while retry_count <= max_retries:
-            try:
-                if not source_conn:
-                    if source_pool:
-                        logging.debug(f"[{table_name}] Source DB 연결 획득 시도... (Retry: {retry_count})")
-                        source_conn = acquire_connection_with_retry(source_pool, "Source")
-                    else:
-                        source_conn = get_db_connection(SOURCE_DB_CONFIG)
-
-                if not target_conn:
-                    if target_pool:
-                        logging.debug(f"[{table_name}] Target DB 연결 획득 시도... (Retry: {retry_count})")
-                        target_conn = acquire_connection_with_retry(target_pool, "Target")
-                    else:
-                        target_conn = get_db_connection(TARGET_DB_CONFIG)
-
-                logging.debug(f"[{table_name}] DB 연결 획득 완료. 마이그레이션 시작 (Start: {current_sync_start_date})...")
-
-                def _sync_progress_callback(progress_info):
-                    nonlocal current_sync_start_date
-                    # 슬라이스 전체가 정상 완료된 경우에만 재시도 체크포인트를 전진시켜 청크 중간 끊김 시 데이터 유실 방지
-                    if progress_info.get("event") == "slice_complete":
-                        current_sync_start_date = progress_info["completed_slice_end"]
-                        return
-
-                    with cycle_status_lock:
-                        start_str = progress_info["slice_start"].strftime("%H:%M")
-                        end_str = progress_info["slice_end"].strftime("%H:%M")
-                        proc_count = progress_info["processed"]
-                        current_status.update(
-                            {
-                                "message": f"[{start_str}~{end_str}] {proc_count:,}건 처리 중 (Retry: {retry_count})",
-                                "processed": proc_count,
-                                "last_sync_time": progress_info["current_max_ts"].strftime("%Y-%m-%d %H:%M:%S"),
-                            }
-                        )
-
-                result = migrate(
-                    table_name=table_name,
-                    p_keys=table_config["primary_keys"],
-                    date_column_name=table_config["date_column"],
-                    fetchsize=FETCH_SIZE,
-                    start_date=current_sync_start_date,
-                    end_date=sync_start_time,
-                    source_conn=source_conn,
-                    target_conn=target_conn,
-                    update_callback=_sync_progress_callback,
-                    hint_index_column=table_config.get("hint_index_column"),
-                    index_scan_gap_minutes=_cfg_number(table_config, "index_scan_gap_minutes", 0),
-                    hint=table_config.get("hint"),
+            if should_record_skip:
+                logging.critical(
+                    f"[{table_name}] 연속 실패 {failures}회 및 {MAX_FAILURE_DURATION_MINUTES}분 경과. 해당 구간 건너뜀."
+                )
+            else:
+                current_status.update(
+                    {
+                        "status": "failed",
+                        "processed": result["processed"],
+                        "errors": result["errors"],
+                        "message": (
+                            f"일시적 실패: {result['errors']}건 오류. 재시도 예정 "
+                            f"({_skip_eta_text(current_status, remaining_min)})."
+                        ),
+                    }
                 )
 
-                with cycle_status_lock:
-                    current_status = cycle_status["tables"][table_name]
+    if result["errors"] > 0 and should_record_skip:
+        _skip_failed_range(
+            table_name,
+            start_date,
+            sync_start_time,
+            result["errors"],
+            "MAX_CONSECUTIVE_FAILURES_EXCEEDED",
+            {
+                "status": "persistent_failure",
+                "processed": result["processed"],
+                "errors": result["errors"],
+                "message": f"영구 실패: {result['errors']}건 오류. 구간 건너뜀.",
+            },
+        )
 
-                    if result["errors"] == 0:
-                        # 안전 마진 재스캔으로 인해 과거 행만 조회된 경우(max_ts <= last_sync) 윈도우 종료 시각으로 전진시켜 무한 재스캔 방지
-                        if result["max_ts"] <= last_sync:
-                            new_last_sync_time = max(last_sync, sync_start_time)
-                        else:
-                            new_last_sync_time = result["max_ts"]
 
-                        current_status["last_sync_time"] = new_last_sync_time.strftime("%Y-%m-%d %H:%M:%S")
-                        update_last_sync_time(table_name, new_last_sync_time, file_update_lock)
-                        logging.log(logging.INFO if result["processed"] >= 1 else logging.DEBUG, f"[{table_name}] 동기화 완료: {result['processed']}건 처리, 새 저장 지점 {new_last_sync_time.isoformat()}")
-
-                        current_status.update(
-                            {
-                                "status": "success" if result["processed"] > 0 else "no_data",
-                                "processed": result["processed"],
-                                "errors": 0,
-                                "message": (
-                                    f"성공 (처리: {result['processed']})"
-                                    if result["processed"] > 0
-                                    else "변경 데이터 없음"
-                                ),
-                            }
-                        )
-                        _reset_failure(current_status)
-                    else:
-                        should_record_skip, remaining_min = _register_failure(current_status)
-                        failures = current_status["consecutive_failures"]
-                        logging.warning(f"[{table_name}] 데이터 처리 중 오류 발생. 연속 실패: {failures}")
-
-                        if should_record_skip:
-                            logging.critical(
-                                f"[{table_name}] 연속 실패 {failures}회 및 {MAX_FAILURE_DURATION_MINUTES}분 경과. 해당 구간 건너뜀."
-                            )
-                        else:
-                            current_status.update(
-                                {
-                                    "status": "failed",
-                                    "processed": result["processed"],
-                                    "errors": result["errors"],
-                                    "message": (
-                                        f"일시적 실패: {result['errors']}건 오류. 재시도 예정 "
-                                        f"({_skip_eta_text(current_status, remaining_min)})."
-                                    ),
-                                }
-                            )
-
-                if result["errors"] > 0 and should_record_skip:
-                    _skip_failed_range(
-                        table_name,
-                        start_date,
-                        sync_start_time,
-                        result["errors"],
-                        "MAX_CONSECUTIVE_FAILURES_EXCEEDED",
-                        {
-                            "status": "persistent_failure",
-                            "processed": result["processed"],
-                            "errors": result["errors"],
-                            "message": f"영구 실패: {result['errors']}건 오류. 구간 건너뜀.",
-                        },
-                    )
-
-                break
-
-            except Exception as e:
-                if _is_connection_error(e, source_conn, target_conn):
-                    retry_count += 1
-                    logging.warning(
-                        f"[{table_name}] 연결 오류 감지: {e}. 재시도 {retry_count}/{max_retries}..."
-                    )
-
-                    try:
-                        if source_pool and source_conn:
-                            source_pool.drop(source_conn)
-                        elif source_conn:
-                            source_conn.close()
-                    except Exception:
-                        pass
-                    try:
-                        if target_pool and target_conn:
-                            target_pool.drop(target_conn)
-                        elif target_conn:
-                            target_conn.close()
-                    except Exception:
-                        pass
-
-                    source_conn = None
-                    target_conn = None
-
-                    if retry_count > max_retries:
-                        logging.error(f"[{table_name}] 최대 재시도 횟수 초과. 작업을 중단합니다.")
-                        raise
-
-                    time.sleep(5)
-                else:
-                    raise
-
-    except Exception as e:
-        error_message = f"오류 발생: {str(e)}"
-        logging.error(f"[{table_name}] 작업 실패. {error_message}", exc_info=True)
-        is_conn_err = _is_connection_error(e, source_conn, target_conn)
-        should_record_skip = False
-        with cycle_status_lock:
-            current_status = cycle_status["tables"][table_name]
-            if not is_conn_err:
-                should_record_skip, remaining_min = _register_failure(current_status)
-                if should_record_skip:
-                    logging.critical(
-                        f"[{table_name}] 비-연결 예외 연속 실패 및 {MAX_FAILURE_DURATION_MINUTES}분 경과. 해당 구간 건너뜀."
-                    )
-                else:
-                    current_status.update(
-                        {
-                            "status": "failed",
-                            "message": f"{error_message} ({_skip_eta_text(current_status, remaining_min)})",
-                        }
-                    )
+def _handle_sync_failure(table_name, e, source_conn, target_conn, skip_start, sync_start_time):
+    """예외로 실패했을 때 상태를 갱신하고, 건너뛸 조건이면 구간을 건너뜁니다. except 블록 안에서 불러야 오류 위치가 로그에 남습니다."""
+    error_message = f"오류 발생: {str(e)}"
+    logging.error(f"[{table_name}] 작업 실패. {error_message}", exc_info=True)
+    is_conn_err = _is_connection_error(e, source_conn, target_conn)
+    should_record_skip = False
+    with cycle_status_lock:
+        current_status = cycle_status["tables"][table_name]
+        if not is_conn_err:
+            should_record_skip, remaining_min = _register_failure(current_status)
+            if should_record_skip:
+                logging.critical(
+                    f"[{table_name}] 비-연결 예외 연속 실패 및 {MAX_FAILURE_DURATION_MINUTES}분 경과. 해당 구간 건너뜀."
+                )
             else:
-                # 연결 오류는 실패 횟수에 넣지 않되, 이미 시작된 실패 타이머는 유지합니다.
-                current_status.update({"status": "failed", "message": error_message})
-        if should_record_skip:
-            _skip_failed_range(
-                table_name,
-                current_sync_start_date or sync_start_time,
-                sync_start_time,
-                1,
-                f"MAX_CONSECUTIVE_FAILURES_EXCEEDED: {type(e).__name__}",
-                {
-                    "status": "persistent_failure",
-                    "message": f"영구 실패(예외): {str(e)}. 구간 건너뜀.",
-                },
-            )
-    finally:
-        try:
-            if source_pool and source_conn:
-                source_pool.release(source_conn)
-            elif source_conn:
-                source_conn.close()
+                current_status.update(
+                    {
+                        "status": "failed",
+                        "message": f"{error_message} ({_skip_eta_text(current_status, remaining_min)})",
+                    }
+                )
+        else:
+            # 연결 오류는 실패 횟수에 넣지 않되, 이미 시작된 실패 타이머는 유지합니다.
+            current_status.update({"status": "failed", "message": error_message})
+    if should_record_skip:
+        _skip_failed_range(
+            table_name,
+            skip_start,
+            sync_start_time,
+            1,
+            f"MAX_CONSECUTIVE_FAILURES_EXCEEDED: {type(e).__name__}",
+            {
+                "status": "persistent_failure",
+                "message": f"영구 실패(예외): {str(e)}. 구간 건너뜀.",
+            },
+        )
 
-            if target_pool and target_conn:
-                target_pool.release(target_conn)
-            elif target_conn:
-                target_conn.close()
-        except Exception as e:
-            logging.warning(f"[{table_name}] 연결 해제 중 오류 (무시됨): {e}")
 
-        duration = time.monotonic() - start_op_time
-        with cycle_status_lock:
-            cycle_status["tables"][table_name]["duration"] = duration
-
-        logging.debug(f"[{table_name}] 테이블 작업 종료.")
-
-    # 증분 동기화가 정상일 때만 주기적 재조정 스캔 (늦게 커밋된 데이터 보정)
+def _maybe_start_reconcile(table_config, sync_start_time, source_pool, target_pool):
+    """증분이 정상일 때만 주기적 재조정 스캔을 제출합니다(늦게 커밋된 데이터 보정)."""
+    table_name = table_config["table_name"]
     with cycle_status_lock:
         info = cycle_status["tables"][table_name]
         orig_status = info.get("status")
@@ -1015,6 +928,123 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
             info = cycle_status["tables"][table_name]
             if info.get("status") == "reconciling":
                 info.update({"status": orig_status, "message": orig_msg})
+
+
+def sync_single_table(table_config, sync_start_time, source_pool=None, target_pool=None):
+    """단일 테이블 동기화 작업을 수행하고 대시보드용 상태를 업데이트합니다."""
+    table_name = table_config["table_name"]
+    start_op_time = time.monotonic()
+
+    last_sync = _load_checkpoint(table_name, sync_start_time)
+
+    logging.debug(f"[{table_name}] Worker 시작 - 초기 상태 설정 중")
+    with cycle_status_lock:
+        current_status = cycle_status["tables"][table_name]
+        current_status.update(
+            {
+                "status": "in_progress",
+                "message": "작업 시작",
+                "last_sync_time": last_sync.strftime("%Y-%m-%d %H:%M:%S"),
+                "consecutive_failures": current_status.get("consecutive_failures", 0),
+            }
+        )
+
+    source_conn, target_conn = None, None
+    max_retries = 3
+    retry_count = 0
+    current_sync_start_date = None
+
+    try:
+        logging.debug(f"[{table_name}] Previous sync time: {last_sync.isoformat()}")
+        safety_margin = _cfg_number(table_config, "safety_margin_seconds", SAFETY_MARGIN_SECONDS)
+        start_date = last_sync - timedelta(seconds=safety_margin)
+        logging.debug(
+            f"[{table_name}] 안전 마진 {safety_margin}초 적용: "
+            f"{last_sync.isoformat()}부터가 아닌 {start_date.isoformat()}부터 스캔합니다."
+        )
+        logging.debug(f"[{table_name}] Current cycle window end: {sync_start_time.isoformat()}")
+
+        current_sync_start_date = start_date
+
+        while retry_count <= max_retries:
+            try:
+                if not source_conn:
+                    source_conn = _acquire_connection(table_name, source_pool, SOURCE_DB_CONFIG, "Source", retry_count)
+                if not target_conn:
+                    target_conn = _acquire_connection(table_name, target_pool, TARGET_DB_CONFIG, "Target", retry_count)
+
+                logging.debug(f"[{table_name}] DB 연결 획득 완료. 마이그레이션 시작 (Start: {current_sync_start_date})...")
+
+                def _sync_progress_callback(progress_info):
+                    nonlocal current_sync_start_date
+                    # 슬라이스 전체가 정상 완료된 경우에만 재시도 체크포인트를 전진시켜 청크 중간 끊김 시 데이터 유실 방지
+                    if progress_info.get("event") == "slice_complete":
+                        current_sync_start_date = progress_info["completed_slice_end"]
+                        return
+
+                    with cycle_status_lock:
+                        start_str = progress_info["slice_start"].strftime("%H:%M")
+                        end_str = progress_info["slice_end"].strftime("%H:%M")
+                        proc_count = progress_info["processed"]
+                        current_status.update(
+                            {
+                                "message": f"[{start_str}~{end_str}] {proc_count:,}건 처리 중 (Retry: {retry_count})",
+                                "processed": proc_count,
+                                "last_sync_time": progress_info["current_max_ts"].strftime("%Y-%m-%d %H:%M:%S"),
+                            }
+                        )
+
+                result = migrate(
+                    table_name=table_name,
+                    p_keys=table_config["primary_keys"],
+                    date_column_name=table_config["date_column"],
+                    fetchsize=FETCH_SIZE,
+                    start_date=current_sync_start_date,
+                    end_date=sync_start_time,
+                    source_conn=source_conn,
+                    target_conn=target_conn,
+                    update_callback=_sync_progress_callback,
+                    hint_index_column=table_config.get("hint_index_column"),
+                    index_scan_gap_minutes=_cfg_number(table_config, "index_scan_gap_minutes", 0),
+                    hint=table_config.get("hint"),
+                )
+
+                _finish_incremental(table_name, result, last_sync, start_date, sync_start_time)
+
+                break
+
+            except Exception as e:
+                if _is_connection_error(e, source_conn, target_conn):
+                    retry_count += 1
+                    logging.warning(
+                        f"[{table_name}] 연결 오류 감지: {e}. 재시도 {retry_count}/{max_retries}..."
+                    )
+
+                    _drop_connections(source_pool, source_conn, target_pool, target_conn)
+
+                    source_conn = None
+                    target_conn = None
+
+                    if retry_count > max_retries:
+                        logging.error(f"[{table_name}] 최대 재시도 횟수 초과. 작업을 중단합니다.")
+                        raise
+
+                    time.sleep(5)
+                else:
+                    raise
+
+    except Exception as e:
+        _handle_sync_failure(table_name, e, source_conn, target_conn, current_sync_start_date or sync_start_time, sync_start_time)
+    finally:
+        _release_connections(table_name, source_pool, source_conn, target_pool, target_conn)
+
+        duration = time.monotonic() - start_op_time
+        with cycle_status_lock:
+            cycle_status["tables"][table_name]["duration"] = duration
+
+        logging.debug(f"[{table_name}] 테이블 작업 종료.")
+
+    _maybe_start_reconcile(table_config, sync_start_time, source_pool, target_pool)
 
 
 def main_service_loop():
