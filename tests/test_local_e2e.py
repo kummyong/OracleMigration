@@ -1002,6 +1002,90 @@ class LocalE2ETests(unittest.TestCase):
             root.handlers[:] = saved_handlers
             root.setLevel(saved_level)
 
+    def _setup_skip_ready_table(self, now):
+        """적재가 항상 실패하고, 이번 실패로 건너뛰기 조건(3회·30분)을 채우는 테이블."""
+        self.source_store.create_table("TB_FAIL", ["MSG", "UPD_DT"], pks=[], rows=[{"MSG": "x", "UPD_DT": now - timedelta(seconds=30)}])
+        self.target_store.create_table("TB_FAIL", ["MSG", "UPD_DT"], pks=[], rows=[])
+        self.target_store.fail_tables.add("DB_TESTER.TB_FAIL")
+        mu.update_last_sync_time("TB_FAIL", now - timedelta(minutes=1), rss.file_update_lock)
+        rss.cycle_status = {"tables": {"TB_FAIL": {
+            "status": "failed", "message": "", "enabled": True, "consecutive_failures": 2,
+            "first_failure_mono": time.monotonic() - (rss.MAX_FAILURE_DURATION_MINUTES * 60 + 1)}}}
+        return {"table_name": "TB_FAIL", "enabled": True, "primary_keys": [], "date_column": "UPD_DT"}
+
+    def _dead_letters(self):
+        if not os.path.exists(self.skipped_ranges_path):
+            return []
+        with open(self.skipped_ranges_path, encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_skip_waits_when_dead_letter_cannot_be_written(self):
+        """건너뛴 구간을 기록하지 못하면 저장 지점을 옮기지 않고(건너뛰지 않고) 다음 회차에 다시 시도해야 함."""
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_skip_ready_table(now)
+        before = mu.get_last_sync_time("TB_FAIL", rss.file_update_lock)
+        rss.SKIPPED_RANGES_FILE = self.temp_dir.name  # 폴더 경로라 파일로 열 수 없음 -> 기록 실패
+        rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        info = rss.cycle_status["tables"]["TB_FAIL"]
+        self.assertEqual(mu.get_last_sync_time("TB_FAIL", rss.file_update_lock), before)  # 저장 지점 그대로
+        self.assertEqual(info["status"], "failed")
+        self.assertIn("구간 건너뛰기 보류", info["message"])
+        self.assertEqual(info["consecutive_failures"], 3)  # 실패 횟수 유지 -> 다음 회차에 바로 다시 시도
+
+        rss.SKIPPED_RANGES_FILE = self.skipped_ranges_path  # 기록이 다시 가능해지면 그때 건너뜀
+        later = now + timedelta(seconds=10)
+        rss.sync_single_table(cfg, later, self.source_pool, self.target_pool)
+        self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["status"], "persistent_failure")
+        self.assertEqual(mu.get_last_sync_time("TB_FAIL", rss.file_update_lock), later)
+        letters = self._dead_letters()
+        self.assertEqual(len(letters), 1)
+        self.assertEqual((letters[0]["table_name"], letters[0]["skipped_to"]), ("TB_FAIL", later.isoformat()))
+
+    def test_skip_records_range_before_moving_checkpoint(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_skip_ready_table(now)
+        order = []
+        orig_record, orig_update = rss.record_skipped_range, rss.update_last_sync_time
+
+        def record(*a, **k):
+            order.append("record")
+            return orig_record(*a, **k)
+
+        def update(*a, **k):
+            order.append("checkpoint")
+            return orig_update(*a, **k)
+
+        rss.record_skipped_range, rss.update_last_sync_time = record, update
+        try:
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        finally:
+            rss.record_skipped_range, rss.update_last_sync_time = orig_record, orig_update
+        self.assertEqual(order, ["record", "checkpoint"])
+        self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["status"], "persistent_failure")
+
+    def test_exception_skip_waits_when_dead_letter_cannot_be_written(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_skip_ready_table(now)
+        before = mu.get_last_sync_time("TB_FAIL", rss.file_update_lock)
+        orig_migrate = rss.migrate
+
+        def broken_migrate(**kw):
+            raise ValueError("schema mismatch")  # 연결 오류가 아닌 예외
+
+        rss.migrate = broken_migrate
+        try:
+            rss.SKIPPED_RANGES_FILE = self.temp_dir.name
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+            self.assertEqual(mu.get_last_sync_time("TB_FAIL", rss.file_update_lock), before)
+            self.assertIn("구간 건너뛰기 보류", rss.cycle_status["tables"]["TB_FAIL"]["message"])
+            rss.SKIPPED_RANGES_FILE = self.skipped_ranges_path
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        finally:
+            rss.migrate = orig_migrate
+        self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["status"], "persistent_failure")
+        self.assertEqual(mu.get_last_sync_time("TB_FAIL", rss.file_update_lock), now)
+        self.assertIn("ValueError", self._dead_letters()[0]["reason"])
+
     def test_reconcile_drops_only_unhealthy_connection(self):
         now = datetime.now().replace(microsecond=0)
         cfg = self._setup_late_commit_table(now, pks=["ID"])

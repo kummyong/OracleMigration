@@ -297,7 +297,7 @@ def _skip_eta_text(status, remaining_min):
 
 
 def record_skipped_range(table_name, start_dt, end_dt, error_count, reason):
-    """서킷 브레이커 작동으로 건너뛴 데이터 구간을 Dead-Letter 로그(JSONL)에 기록하고 알림을 발송합니다."""
+    """서킷 브레이커 작동으로 건너뛴 데이터 구간을 Dead-Letter 로그(JSONL)에 기록하고 알림을 발송합니다. 파일 기록에 성공하면 True를 반환합니다."""
     entry = {
         "recorded_at": datetime.now().isoformat(),
         "table_name": table_name,
@@ -306,6 +306,7 @@ def record_skipped_range(table_name, start_dt, end_dt, error_count, reason):
         "error_count": error_count,
         "reason": reason,
     }
+    recorded = False
     with file_update_lock:
         try:
             parent_dir = os.path.dirname(SKIPPED_RANGES_FILE)
@@ -313,11 +314,14 @@ def record_skipped_range(table_name, start_dt, end_dt, error_count, reason):
                 os.makedirs(parent_dir, exist_ok=True)
             with open(SKIPPED_RANGES_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            recorded = True
         except Exception as e:
             logging.error(f"[{table_name}] 건너뛴 구간 기록 실패: {e}")
 
     webhook_url = getattr(app_config, "ALERT_WEBHOOK_URL", "")
-    if webhook_url:
+    if recorded and webhook_url:
         try:
             req = urllib.request.Request(
                 webhook_url,
@@ -329,6 +333,38 @@ def record_skipped_range(table_name, start_dt, end_dt, error_count, reason):
                 pass
         except Exception as e:
             logging.warning(f"[{table_name}] 장애 알림 Webhook 전송 실패: {e}")
+    return recorded
+
+
+def _skip_failed_range(table_name, start_dt, sync_start_time, error_count, reason, status_fields):
+    """건너뛸 구간을 먼저 기록하고, 기록에 성공했을 때만 저장 지점을 옮깁니다. 건너뛰었으면 True를 반환합니다."""
+    recorded = record_skipped_range(
+        table_name=table_name,
+        start_dt=start_dt,
+        end_dt=sync_start_time,
+        error_count=error_count,
+        reason=reason,
+    )
+    if not recorded:
+        logging.critical(
+            f"[{table_name}] 건너뛸 구간을 기록하지 못해 건너뛰지 않습니다. 저장 지점을 유지하고 다음 회차에 다시 시도합니다."
+        )
+        with cycle_status_lock:
+            cycle_status["tables"][table_name].update(
+                {
+                    "status": "failed",
+                    "message": "구간 건너뛰기 보류: 기록 파일 저장 실패 (저장 지점 유지, 재시도 중)",
+                }
+            )
+        return False
+
+    update_last_sync_time(table_name, sync_start_time, file_update_lock)
+    with cycle_status_lock:
+        current_status = cycle_status["tables"][table_name]
+        current_status.update(status_fields)
+        current_status["last_sync_time"] = sync_start_time.strftime("%Y-%m-%d %H:%M:%S")
+        _reset_failure(current_status)
+    return True
 
 
 def setup_logging():
@@ -729,17 +765,6 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
                             logging.critical(
                                 f"[{table_name}] 연속 실패 {failures}회 및 {MAX_FAILURE_DURATION_MINUTES}분 경과. 해당 구간 건너뜀."
                             )
-                            update_last_sync_time(table_name, sync_start_time, file_update_lock)
-                            current_status.update(
-                                {
-                                    "status": "persistent_failure",
-                                    "processed": result["processed"],
-                                    "errors": result["errors"],
-                                    "message": f"영구 실패: {result['errors']}건 오류. 구간 건너뜀.",
-                                    "last_sync_time": sync_start_time.strftime("%Y-%m-%d %H:%M:%S"),
-                                }
-                            )
-                            _reset_failure(current_status)
                         else:
                             current_status.update(
                                 {
@@ -754,12 +779,18 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
                             )
 
                 if result["errors"] > 0 and should_record_skip:
-                    record_skipped_range(
-                        table_name=table_name,
-                        start_dt=start_date,
-                        end_dt=sync_start_time,
-                        error_count=result["errors"],
-                        reason="MAX_CONSECUTIVE_FAILURES_EXCEEDED",
+                    _skip_failed_range(
+                        table_name,
+                        start_date,
+                        sync_start_time,
+                        result["errors"],
+                        "MAX_CONSECUTIVE_FAILURES_EXCEEDED",
+                        {
+                            "status": "persistent_failure",
+                            "processed": result["processed"],
+                            "errors": result["errors"],
+                            "message": f"영구 실패: {result['errors']}건 오류. 구간 건너뜀.",
+                        },
                     )
 
                 break
@@ -810,15 +841,6 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
                     logging.critical(
                         f"[{table_name}] 비-연결 예외 연속 실패 및 {MAX_FAILURE_DURATION_MINUTES}분 경과. 해당 구간 건너뜀."
                     )
-                    update_last_sync_time(table_name, sync_start_time, file_update_lock)
-                    current_status.update(
-                        {
-                            "status": "persistent_failure",
-                            "message": f"영구 실패(예외): {str(e)}. 구간 건너뜀.",
-                            "last_sync_time": sync_start_time.strftime("%Y-%m-%d %H:%M:%S"),
-                        }
-                    )
-                    _reset_failure(current_status)
                 else:
                     current_status.update(
                         {
@@ -830,12 +852,16 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
                 # 연결 오류는 실패 횟수에 넣지 않되, 이미 시작된 실패 타이머는 유지합니다.
                 current_status.update({"status": "failed", "message": error_message})
         if should_record_skip:
-            record_skipped_range(
-                table_name=table_name,
-                start_dt=current_sync_start_date or sync_start_time,
-                end_dt=sync_start_time,
-                error_count=1,
-                reason=f"MAX_CONSECUTIVE_FAILURES_EXCEEDED: {type(e).__name__}",
+            _skip_failed_range(
+                table_name,
+                current_sync_start_date or sync_start_time,
+                sync_start_time,
+                1,
+                f"MAX_CONSECUTIVE_FAILURES_EXCEEDED: {type(e).__name__}",
+                {
+                    "status": "persistent_failure",
+                    "message": f"영구 실패(예외): {str(e)}. 구간 건너뜀.",
+                },
             )
     finally:
         try:
