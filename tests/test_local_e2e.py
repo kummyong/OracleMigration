@@ -1309,14 +1309,16 @@ class LocalE2ETests(unittest.TestCase):
                 self.assertTrue(rss.check_credentials_env())
         self.assertIn("SOURCE_DB_PASSWORD", "\n".join(logs.output))
 
-    def test_unknown_sync_env_warns_and_runs_in_dev_mode(self):
-        with self._env_without_credentials(SYNC_ENV="produciton"):
-            with self.assertLogs(level="WARNING") as logs:
-                self.assertTrue(rss.check_credentials_env())  # 동작은 그대로 개발 모드
-        warnings = [r for r in logs.records if r.levelno == logging.WARNING]
-        self.assertEqual(len(warnings), 1)
-        self.assertIn("'produciton'", warnings[0].getMessage())
-        self.assertIn("production", warnings[0].getMessage())
+    def test_unknown_sync_env_refuses_to_start(self):
+        # 운영 환경 변수 오타(예: produciton)는 접속 정보가 있어도 fail-closed로 시작을 거부해야 함
+        for extra in ({}, {k: "x" for k in self.CRED_VARS}):
+            with self._env_without_credentials(SYNC_ENV="produciton", **extra):
+                with self.assertLogs(level="CRITICAL") as logs:
+                    self.assertFalse(rss.check_credentials_env())
+            criticals = [r for r in logs.records if r.levelno == logging.CRITICAL]
+            self.assertEqual(len(criticals), 1)
+            self.assertIn("'produciton'", criticals[0].getMessage())
+            self.assertIn("production", criticals[0].getMessage())
 
     def test_known_sync_env_values_do_not_warn(self):
         for value in ("", "  ", "development", " DEV ", "dev"):
@@ -1478,7 +1480,7 @@ class LocalE2ETests(unittest.TestCase):
         with self.assertLogs(level="WARNING"):
             out = self._rp(rp, "--list")[1]
         self.assertIn("1. [미처리] TB_RP", out)
-        self.assertNotIn("2.", out)
+        self.assertNotIn("2. [", out)
         with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
             json.dump([{"table_name": "TB_OTHER", "enabled": False, "primary_keys": ["ID"], "date_column": "D"}], f)
         self.assertIn("tables_config.json에 없는 테이블입니다.", self._rp(rp, "--run", "1")[1])

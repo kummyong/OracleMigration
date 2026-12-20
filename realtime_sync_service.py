@@ -414,7 +414,11 @@ def check_credentials_env():
             return False
         return True
     if sync_env not in ("", "development", "dev"):
-        logging.warning(f"SYNC_ENV 값 {os.environ.get('SYNC_ENV')!r}을(를) 알 수 없어 개발 모드로 실행합니다. 운영이면 production, 개발이면 development로 설정하세요.")
+        logging.critical(
+            f"알 수 없는 SYNC_ENV 값 {os.environ.get('SYNC_ENV')!r}입니다. "
+            "허용된 값(production, prod, development, dev 또는 미설정)만 사용할 수 있어 서비스를 시작하지 않습니다."
+        )
+        return False
     if missing:
         logging.info(f"개발 모드: 환경 변수가 없는 접속 정보는 config.py 값을 씁니다: {', '.join(missing)}")
     return True
