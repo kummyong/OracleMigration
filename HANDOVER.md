@@ -1,42 +1,174 @@
-# 프로젝트 인수인계서 (Handover Note)
+# 프로젝트 인수인계서
 
-## 1. 프로젝트 개요
-Oracle DB 간의 실시간 데이터 동기화를 위한 마이그레이션 서비스입니다. 대용량 데이터 처리를 위한 자율 주행 청킹(Adaptive Chunking)과 안정성을 위한 서킷 브레이커 패턴이 적용되어 있습니다.
+최종 갱신: 2026-12-20
 
-## 2. 주요 수정 및 조치 사항 (2026-02-27)
+## 1. 개요
 
-### A. 시스템 기반 구축
-- **`config.py` 생성**: 누락되었던 핵심 설정 파일을 생성했습니다. DB 연결 정보 및 파일 경로를 중앙 관리합니다.
-- **의존성 최신화**: `requirements.txt`에 `oracledb`를 추가하여 Oracle Instant Client 설치 없이도 'Thin 모드'로 작동할 수 있도록 개선했습니다.
+Oracle DB에서 다른 Oracle DB로 바뀐 데이터를 주기적으로 옮기는 실시간 증분 동기화 서비스입니다.
 
-### B. 안정성 및 호환성 강화
-- **스키마 포함 테이블 처리**: `migration_utils.py`에 `get_quoted_table` 함수를 도입하여 `USER.TABLE_NAME` 형식의 테이블도 `"USER"."TABLE_NAME"`으로 올바르게 쿼팅되도록 수정했습니다.
-- **ORA-01461 오류 방지**: `migration_utils.py`에서 4000바이트 이상의 문자열에 대해 불필요하게 `CLOB`으로 강제 바인딩하던 로직을 제거했습니다. Oracle 드라이버가 자동으로 타입을 협상하도록 하여 `VARCHAR2` 컬럼 적재 시의 오류 가능성을 줄였습니다.
+파이썬과 `oracledb`(얇은 모드, Thin mode)를 씁니다. Oracle Instant Client 설치가 필요 없습니다. 의존성은 `requirements.txt`의 `oracledb>=2.0.0` 하나입니다.
 
-### D. 서비스 통합 제어 및 주기 설정
-- **전체 시작/중지 기능**: 대시보드 상단에 [전체 시작], [전체 중지] 버튼을 추가했습니다.
-    - **시작 버튼 클릭 시**: 서비스가 활성화되어 동기화 사이클이 돌아갑니다.
-    - **중지 버튼 클릭 시**: 현재 진행 중인 사이클이 완료된 후 다음 사이클부터는 대기 상태로 유지됩니다.
-- **동기화 주기 가변 설정**: TextBox를 통해 동기화 주기(초)를 실시간으로 변경할 수 있습니다. 변경된 주기는 즉시 `service_config.json`에 저장되어 영구 적용됩니다.
-- **설정 영구 저장**: 전체 서비스 실행 상태와 동기화 주기는 `service_config.json` 파일을 통해 관리되어 서비스 재시작 시에도 이전 상태가 유지됩니다.
+주요 파일과 폴더는 다음과 같습니다.
 
-## 3. 현재 상태 및 실행 방법
+- `realtime_sync_service.py`: 서비스 본체와 대시보드 화면 프로그래밍 인터페이스(API)
+- `migration_utils.py`: 읽기·적재 처리와 저장 지점 파일 관리
+- `database.py`: DB 연결과 연결 풀, DB 현재 시각 조회
+- `dashboard_generator.py`: 대시보드 HTML 생성
+- `init_config.py`: `tables_config.json` 자동 생성
+- `config.py`: 접속 정보 파일(`config.py.example`을 복사해 만들며, git에 올리지 않음)
+- `dev_tools/`: 시험용 DB와 데이터 스크립트, `docker-compose.yml`
+- `tests/`: 시험 코드
 
-### 실행 방법
-1. `.venv` 활성화: `.\.venv\Scripts\activate`
-2. 패키지 설치: `pip install -r requirements.txt`
-3. 서비스 실행: `python realtime_sync_service.py`
-4. 대시보드 확인: 브라우저에서 `dashboard.html` 열기 (또는 `http://127.0.0.1:8081` 접속)
+## 2. 동작 방식
 
-### 대시보드 제어
-- 각 테이블 행의 **[중지] / [재개]** 버튼을 통해 실시간으로 동기화 여부를 제어할 수 있습니다.
-- 제어 명령은 다음 동기화 사이클(기본 30초)부터 즉시 적용됩니다.
+1. 서비스는 회차(사이클)마다 동작합니다. 주기는 기본 `30`초이며 대시보드에서 `5`~`86400`초로 바꿀 수 있습니다. 테이블은 최대 `10`개를 동시에 처리합니다.
+2. 회차의 기준 시각은 원본 DB의 현재 시각입니다. DB 시각을 못 읽으면 그 회차를 건너뜁니다. PC와 DB의 시간대가 다를 수 있어 PC 시각으로 대신하지 않습니다.
+3. 테이블마다 `date_column` 값이 (마지막 저장 지점 − 안전 마진) 이상이고 회차 기준 시각 미만인 행을 읽습니다. 안전 마진은 기본 `60`초입니다. 늦게 반영(커밋)된 행을 놓치지 않으려고 조금 앞에서부터 다시 읽는 값입니다. 테이블별로 `safety_margin_seconds`로 바꿀 수 있습니다.
+4. 적재 방식은 기본 키(PK) 유무에 따라 다릅니다. 기본 키가 있는 테이블은 MERGE로 넣고, 값이 실제로 바뀐 행만 갱신합니다. 기본 키가 없는 테이블은 `60`분 단위 구간마다 대상에서 그 구간을 지우고(DELETE) 다시 넣습니다(INSERT). 한 구간은 한 작업 단위(트랜잭션)라서 실패하면 그 구간 전체가 되돌려지고 기존 데이터는 그대로 남습니다.
+5. 읽을 범위가 `1`시간보다 길면 먼저 최솟값과 최댓값(MIN/MAX)을 한 번 조회해 데이터가 없는 구간은 건너뜁니다.
+6. 기본 키가 있는 테이블은 묶음 적재가 실패하면 한 행씩 다시 넣어 문제 있는 행만 오류로 셉니다. 기본 키가 없는 테이블은 4번처럼 그 구간 전체를 되돌립니다.
+7. 저장 지점(`last_sync.json`)은 그 회차에 오류가 하나도 없을 때만 옮깁니다. 옮길 위치는 읽은 데이터 중 가장 늦은 `date_column` 값이고, 새 데이터가 없으면 회차 기준 시각입니다. 저장 지점이 없으면 지금부터 `3`일 전부터 읽습니다. 저장 지점이 DB 현재 시각보다 `5`분 넘게 미래이면 잘못된 값으로 보고 `3`일 전부터 다시 읽습니다.
+8. 재조정 스캔(reconcile)으로 안전 마진보다 늦게 반영된 행을 잡습니다. 기본 키가 있는 테이블은 기본 `60`분마다 최근 `3`시간을 다시 읽습니다. 테이블별로 `reconcile_interval_minutes`(`0`이면 끔), `reconcile_lookback_hours`로 바꿀 수 있습니다. 기본 키가 없는 테이블은 부하가 커서 기본으로 꺼져 있습니다. 재조정은 별도 작업자 `1`개가 돌립니다. 마지막 재조정 시각은 `last_reconcile.json`에 저장합니다. 처음에는 테이블 이름에 따라 시각을 흩어 한꺼번에 몰리지 않게 합니다.
+9. 실패 처리입니다. 연결 오류는 다음 회차에 다시 시도하며 건너뛰지 않습니다. 그 밖의 오류가 같은 테이블에서 `3`회 이상 연속으로 나고, 첫 실패 후 `30`분이 지나면 그 구간을 건너뜁니다(서킷 브레이커).
+10. 구간을 건너뛸 때는 먼저 `logs/skipped_ranges.jsonl`에 한 줄을 기록합니다. 디스크에 저장된 것을 확인한 뒤에만 저장 지점을 옮기고 상태를 "영구 실패"로 바꿉니다. 기록 항목은 `recorded_at`, `table_name`, `skipped_from`, `skipped_to`, `error_count`, `reason`입니다. 기록에 실패하면 건너뛰지 않고 저장 지점을 그대로 둔 채 다음 회차에 다시 시도합니다. 이때 대시보드에 "구간 건너뛰기 보류"가 보입니다. `SYNC_ALERT_WEBHOOK_URL`이 있으면 같은 내용을 JSON으로 POST 전송합니다(제한 시간 `5`초).
+11. `date_column`이 없거나 비었거나 `CHECK_ME`인 테이블은 `enabled`가 참이어도 실행하지 않고 중지 상태로 둡니다. 대시보드에 안내 문구를 보여 줍니다. 대시보드에서 [재개]를 눌러도 다음 회차에 다시 중지됩니다. 날짜 컬럼을 지정하고 서비스를 다시 시작해야 합니다.
 
-## 4. 향후 작업 권장 사항 (To-do)
-- **테스트 자동화**: `tests/integration_test.py`가 현재 환경(Docker 등)에서 정상 작동하는지 재검증이 필요합니다.
-- **자율 주행 청킹 최적화**: 현재 5초 목표로 설정된 `ideal_fetchsize` 로직을 네트워크 환경에 맞춰 미세 조정할 필요가 있습니다.
-- **로깅 강화**: 영구 실패(`persistent_failure`) 발생 시 관리자에게 알림(Email, Slack 등)을 보내는 기능을 검토하십시오.
+## 3. 설정
 
----
-**작성자:** Gemini CLI Agent
-**날짜:** 2026년 2월 27일
+### tables_config.json
+
+git에 포함되는 테이블 목록 설정 파일입니다. 주요 키는 다음과 같습니다.
+
+- `table_name`: 테이블 이름입니다. `스키마.테이블` 형식도 됩니다.
+- `enabled`: 동기화 여부입니다. 대시보드의 [중지]/[재개] 버튼이 이 값을 바꿉니다.
+- `primary_keys`: 기본 키 컬럼 목록입니다. `null`이면 시작할 때 DB에서 찾습니다. 빈 목록이면 기본 키 없는 테이블로 처리합니다.
+- `date_column`: 변경 시각 컬럼입니다.
+- `hint`: 원본 조회에 붙일 Oracle 힌트입니다(예: `INDEX(TB_A IDX_A)`).
+- `hint_index_column`, `index_scan_gap_minutes`: 색인(인덱스)이 있는 다른 컬럼으로 조회 범위를 좁히는 설정입니다. 기본 키 없는 테이블에서는 정합성을 위해 쓰지 않습니다.
+- `safety_margin_seconds`, `reconcile_interval_minutes`, `reconcile_lookback_hours`: 2장의 3번과 8번을 참고합니다.
+- `description`: 설명입니다.
+- `auto_schema_sync`: 자동 생성 설정에 들어 있지만 현재 쓰이지 않습니다.
+
+### init_config.py
+
+원본 DB 사용자의 모든 테이블을 훑어 `tables_config.json`을 만듭니다. 이미 있는 항목은 그대로 둡니다.
+
+날짜 컬럼은 이름 우선순위로 고릅니다. `MOD`·`UPD`·`LAST`·`CHANGE`가 들어간 컬럼, 다음으로 `REG`·`INS`·`CRE`·`DATE`·`TIME`이 들어간 컬럼, 마지막으로 첫 날짜 컬럼 순서입니다.
+
+날짜 컬럼을 앞에 둔 색인을 찾으면 `hint`를 채웁니다. 날짜 컬럼이 없는 새 테이블은 `enabled: false`, `date_column: "CHECK_ME"`로 넣고 경고를 남깁니다.
+
+### service_config.json
+
+`service_running`과 `sync_interval`을 저장합니다. 파일이 없으면 서비스는 중지 상태와 주기 `30`초로 시작하므로, 대시보드에서 [전체 시작]을 눌러야 합니다. 예시 파일은 `service_config.json.example`입니다.
+
+### 환경 변수
+
+| 이름 | 설명 |
+| --- | --- |
+| `SOURCE_DB_USER`, `SOURCE_DB_PASSWORD`, `SOURCE_DB_DSN`, `TARGET_DB_USER`, `TARGET_DB_PASSWORD`, `TARGET_DB_DSN` | 원본·대상 DB 접속 정보입니다. 없으면 `config.py`에 적힌 값을 씁니다. |
+| `SYNC_ENV` | `production` 또는 `prod`이면 운영 모드입니다. 위 `6`개 중 하나라도 없으면 없는 이름만 기록하고 시작하지 않습니다(종료 코드 `1`). 값은 기록하지 않습니다. 없으면 개발 모드로 지금처럼 동작합니다. |
+| `SYNC_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING`, `ERROR` 중 하나를 지정합니다. 기본값은 `INFO`입니다. |
+| `SYNC_ALERT_WEBHOOK_URL` | 구간을 건너뛸 때 알림을 보낼 주소입니다(2장의 10번 참고). |
+
+### 로그
+
+로그 파일은 `logs/sync_service.log`입니다. 매일 자정에 새 파일로 바꾸고 `30`일치를 남깁니다.
+
+`INFO` 수준에서는 회차마다 요약 한 줄과, 데이터가 바뀐 테이블마다 한 줄만 남깁니다. 경고와 오류는 항상 남습니다. 세부 진행은 `SYNC_LOG_LEVEL=DEBUG`로 봅니다.
+
+### git에 올리지 않는 파일
+
+다음 파일과 폴더는 git에 올리지 않습니다.
+
+- `last_sync.json`
+- `last_reconcile.json`
+- `service_config.json`
+- `dashboard.html`
+- `logs/`
+- `config.py`
+
+## 4. 실행 방법
+
+1. 가상 환경을 만들고 필수 패키지를 설치합니다.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+2. `config.py.example`을 `config.py`로 복사해 접속 정보를 채우거나, 3장의 환경 변수를 설정합니다.
+3. 테이블 설정 파일을 만듭니다. `CHECK_ME`가 들어간 테이블은 날짜 컬럼을 지정한 뒤 `enabled`를 `true`로 바꿉니다.
+
+```powershell
+python init_config.py
+```
+
+4. 서비스를 실행합니다. 운영에서는 PowerShell에서 `$env:SYNC_ENV = "production"`과 접속 정보 환경 변수 `6`개를 넣고 실행합니다.
+
+```powershell
+python realtime_sync_service.py
+```
+
+5. 같은 PC의 브라우저에서 `http://127.0.0.1:8081`을 열어 대시보드를 봅니다. 서버는 `127.0.0.1`에서만 열려 다른 PC에서는 접속할 수 없습니다. 화면은 동기화 주기마다 새로 고쳐집니다.
+6. 서비스를 멈출 때는 `Ctrl+C`를 누릅니다. 진행 중인 작업을 정리하고 멈춥니다.
+
+## 5. 대시보드와 API
+
+대시보드 버튼은 [전체 시작]/[전체 중지], 동기화 주기 입력과 [적용], 테이블별 [중지]/[재개]입니다. 전체 중지는 진행 중인 회차가 끝난 뒤 다음 회차부터 대기합니다.
+
+API는 POST 요청만 받습니다. `X-Sync-Dashboard: 1` 헤더가 없으면 거절합니다. 다른 웹사이트가 브라우저를 통해 몰래 보내는 요청을 막기 위한 것입니다. 요청 주소의 호스트 이름이 `127.0.0.1` 또는 `localhost`가 아니어도 거절합니다. DNS 리바인딩 공격을 막기 위한 것입니다. 대시보드 버튼은 이 헤더를 자동으로 붙입니다.
+
+주소는 다음과 같습니다.
+
+- `/api/toggle?table=테이블명&action=stop` 또는 `action=resume`
+- `/api/global?action=start_all` 또는 `action=stop_all`
+- `/api/set_interval?value=초` (`5`~`86400`)
+
+PowerShell 호출 예시는 다음과 같습니다.
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8081/api/global?action=stop_all" -Headers @{ "X-Sync-Dashboard" = "1" }
+```
+
+API에는 비밀번호나 키가 없습니다. 같은 PC에서만 열리는 것에 기대고 있습니다.
+
+## 6. 설계상 한계
+
+- 원본에서 지운 행은 대상에서 지워지지 않습니다.
+- `date_column` 값을 바꾸지 않은 수정은 찾지 못합니다.
+- 안전 마진과 재조정 범위(기본 `3`시간)보다 더 늦게 반영된 행은 놓칠 수 있습니다. 기본 키 없는 테이블은 재조정이 기본으로 꺼져 있어 안전 마진(`60`초)보다 늦게 반영된 행을 놓칠 수 있습니다.
+- 건너뛴 구간을 다시 처리하는 도구는 아직 없습니다. `logs/skipped_ranges.jsonl`의 구간을 보고 사람이 직접 다시 옮겨야 합니다.
+- 테이블 구조(컬럼) 변경은 자동으로 맞추지 않습니다.
+
+## 7. 시험
+
+가짜 DB 시험은 오라클 없이 실행합니다. 모두 `55`개입니다.
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest tests.test_migration_utils tests.test_local_e2e tests.repro_issue_fix_test
+```
+
+실제 오라클 시험은 시험용 DB 두 개를 띄운 뒤 진행합니다. 이미지는 `gvenzl/oracle-xe:18.4.0-slim`이며 원본 포트는 `1521`, 대상 포트는 `1522`입니다. 시험 계정과 데이터는 `dev_tools/`의 스크립트로 준비합니다. 시험은 모두 `4`개입니다.
+
+```powershell
+docker compose -f dev_tools/docker-compose.yml up -d
+.\.venv\Scripts\python.exe -m unittest tests.integration_test
+```
+
+## 8. 최근 주요 변경 (2026년 12월)
+
+- 재조정을 별도 작업자에서 돌려 재조정이 회차를 붙잡지 않게 했습니다.
+- 회차 기준을 원본 DB 시각으로 하고, DB 시각을 못 읽으면 회차를 건너뛰게 했습니다. 미래로 잘못 저장된 저장 지점을 회복하게 했습니다.
+- 반복 로그를 `DEBUG`로 내리고 `SYNC_LOG_LEVEL`을 추가했습니다. 테이블 `50`개 기준 한 회차의 로그가 `562`줄에서 `1`줄로 줄었습니다.
+- 건너뛸 구간을 먼저 기록하고, 기록에 성공했을 때만 저장 지점을 옮기게 했습니다.
+- 날짜 컬럼이 없는 테이블을 자동 설정에서 꺼 두고, 서비스에서도 실행하지 않게 했습니다.
+- 운영 모드(`SYNC_ENV`)의 접속 정보 확인과 대시보드 API 보호(헤더와 호스트 이름 확인)를 추가했습니다.
+
+## 9. 남은 과제
+
+- 건너뛴 구간을 다시 처리하는 도구
+- `SYNC_ENV`에 알 수 없는 값(오타 등)이 들어오면 경고 남기기
+- `realtime_sync_service.py`의 `sync_single_table` 함수(`300`줄 넘음) 나누기
+- 적재 묶음 크기 자동 조절이 구간마다 처음 값으로 돌아가 거의 조절되지 않는 문제
+- 다른 PC에서 대시보드를 써야 하면 API 키 인증 추가
