@@ -4,7 +4,7 @@
   python reprocess_skipped.py --list
   python reprocess_skipped.py --run 번호 [--force] [--again]
 
---force: 테이블이 중지되지 않았어도 실행합니다(서비스가 꺼져 있을 때만 쓰세요).
+--force: 테이블이 중지되지 않았어도 실행합니다(서비스가 꺼져 있을 때만 쓰세요). 서비스가 이 테이블을 처리하는 중이면 --force를 붙여도 실행하지 않습니다.
 --again: 이미 다시 처리한 구간을 한 번 더 처리합니다.
 저장 지점(last_sync.json)은 바꾸지 않습니다.
 """
@@ -140,35 +140,43 @@ def reprocess(entry, done, force=False, again=False):
         return 1
     cfg = enriched[0]
 
-    print(f"[{table_name}] {start.isoformat()} ~ {end.isoformat()} 구간을 다시 옮깁니다...")
+    with rss.table_run_lock(cfg["table_name"]) as locked:
+        if not locked:
+            print(
+                f"[{table_name}] 서비스가 지금 이 테이블을 처리하고 있습니다(회차 또는 재조정). "
+                "끝난 뒤 다시 실행하세요."
+            )
+            return 1
 
-    source_conn = target_conn = None
-    try:
-        source_conn = rss.get_db_connection(rss.SOURCE_DB_CONFIG)
-        target_conn = rss.get_db_connection(rss.TARGET_DB_CONFIG)
-        result = rss.migrate(
-            table_name=cfg["table_name"],
-            p_keys=cfg["primary_keys"],
-            date_column_name=cfg["date_column"],
-            fetchsize=rss.FETCH_SIZE,
-            start_date=start,
-            end_date=end,
-            source_conn=source_conn,
-            target_conn=target_conn,
-            hint_index_column=cfg.get("hint_index_column"),
-            index_scan_gap_minutes=rss._cfg_number(cfg, "index_scan_gap_minutes", 0),
-            hint=cfg.get("hint"),
-        )
-    except Exception as e:
-        print(f"[{table_name}] 다시 처리하지 못했습니다: {e}")
-        return 1
-    finally:
-        for conn in (source_conn, target_conn):
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+        print(f"[{table_name}] {start.isoformat()} ~ {end.isoformat()} 구간을 다시 옮깁니다...")
+
+        source_conn = target_conn = None
+        try:
+            source_conn = rss.get_db_connection(rss.SOURCE_DB_CONFIG)
+            target_conn = rss.get_db_connection(rss.TARGET_DB_CONFIG)
+            result = rss.migrate(
+                table_name=cfg["table_name"],
+                p_keys=cfg["primary_keys"],
+                date_column_name=cfg["date_column"],
+                fetchsize=rss.FETCH_SIZE,
+                start_date=start,
+                end_date=end,
+                source_conn=source_conn,
+                target_conn=target_conn,
+                hint_index_column=cfg.get("hint_index_column"),
+                index_scan_gap_minutes=rss._cfg_number(cfg, "index_scan_gap_minutes", 0),
+                hint=cfg.get("hint"),
+            )
+        except Exception as e:
+            print(f"[{table_name}] 다시 처리하지 못했습니다: {e}")
+            return 1
+        finally:
+            for conn in (source_conn, target_conn):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     _append_result(entry, result)
 

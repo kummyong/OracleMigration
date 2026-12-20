@@ -1,5 +1,6 @@
 import unittest
 from datetime import datetime, timedelta
+import os
 import types
 from unittest import mock
 
@@ -590,6 +591,67 @@ class MigrationUtilsTests(unittest.TestCase):
         result, conn = self._migrate_recording_fetches([1300], fetchsize=1000, seconds_per_chunk=10.0)
         self.assertEqual(result["processed"], 1300)
         self.assertEqual(conn.fetches, [[1000, 500, 250]])
+
+    # --- 테이블 잠금 (서비스와 재처리 도구 동시 실행 막기) ---
+    def _with_lock_dir(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        orig = getattr(mu, "TABLE_LOCK_DIR", None)
+        mu.TABLE_LOCK_DIR = os.path.join(tmp.name, "logs", "locks")
+        self.addCleanup(lambda: setattr(mu, "TABLE_LOCK_DIR", orig) if orig is not None else delattr(mu, "TABLE_LOCK_DIR"))
+        return tmp.name
+
+    def test_table_run_lock_is_exclusive_per_table_and_released(self):
+        self._with_lock_dir()
+        with mu.table_run_lock("TB_A") as first:
+            self.assertTrue(first)
+            with mu.table_run_lock("tb_a") as second:  # 같은 테이블(대소문자 무시)은 못 잡음
+                self.assertFalse(second)
+            with mu.table_run_lock("TB_B") as other:  # 다른 테이블은 잡힘
+                self.assertTrue(other)
+        with mu.table_run_lock("TB_A") as again:  # 끝나면 풀림
+            self.assertTrue(again)
+
+    def test_table_run_lock_blocks_other_process_until_it_exits(self):
+        import subprocess
+        import sys
+        tmp = self._with_lock_dir()
+        child_code = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import migration_utils as mu\n"
+            "mu.TABLE_LOCK_DIR = sys.argv[2]\n"
+            "with mu.table_run_lock('TB_X') as got:\n"
+            "    print('LOCKED' if got else 'BUSY', flush=True)\n"
+            "    sys.stdin.readline()\n"
+        )
+        proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        proc = subprocess.Popen([sys.executable, "-c", child_code, proj, mu.TABLE_LOCK_DIR],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=tmp)
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "LOCKED")
+            with mu.table_run_lock("TB_X") as got:
+                self.assertFalse(got)  # 다른 프로그램이 잡고 있음
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+            proc.wait(20)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+        with mu.table_run_lock("TB_X") as got:
+            self.assertTrue(got)  # 그 프로그램이 끝나면 잡힘
+
+    def test_table_run_lock_reports_false_when_lock_file_cannot_open(self):
+        tmp = self._with_lock_dir()
+        blocker = os.path.join(tmp, "not_a_dir")
+        open(blocker, "w").close()
+        mu.TABLE_LOCK_DIR = blocker  # 폴더 자리에 파일이 있어 잠금 폴더를 못 만듦
+        with self.assertLogs(level="ERROR"):
+            with mu.table_run_lock("TB_A") as got:
+                self.assertFalse(got)
 
     def test_no_pk_ignores_hint_index_column_to_match_delete_range(self):
         # PK 없는 테이블: DELETE는 날짜 조건만 쓰므로 SELECT에도 힌트 조건이 붙으면 안 됩니다(데이터 유실 방지).

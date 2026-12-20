@@ -291,7 +291,9 @@ class LocalE2ETests(unittest.TestCase):
             "rss_running": rss.SERVICE_RUNNING,
             "rss_interval": rss.SYNC_INTERVAL_SECONDS,
             "rss_status": copy.deepcopy(rss.cycle_status),
+            "mu_lock_dir": getattr(mu, "TABLE_LOCK_DIR", None),
         }
+        mu.TABLE_LOCK_DIR = os.path.join(self.temp_dir.name, "logs", "locks")
 
         mu.cx_Oracle = FakeOracleDriver
         db.cx_Oracle = FakeOracleDriver
@@ -320,6 +322,10 @@ class LocalE2ETests(unittest.TestCase):
         rss.RECONCILE_STATE_FILE = self._orig["rss_reconcile_file"]
         rss.SERVICE_RUNNING = self._orig["rss_running"]
         rss.SYNC_INTERVAL_SECONDS = self._orig["rss_interval"]
+        if self._orig["mu_lock_dir"] is None:
+            del mu.TABLE_LOCK_DIR
+        else:
+            mu.TABLE_LOCK_DIR = self._orig["mu_lock_dir"]
         with rss.cycle_status_lock:
             rss.cycle_status.clear()
             rss.cycle_status.update(self._orig["rss_status"])
@@ -1524,6 +1530,66 @@ class LocalE2ETests(unittest.TestCase):
         self.assertEqual((info["status"], info["message"]), ("no_data", "변경 데이터 없음"))
         self.assertEqual(rss._reconcile_in_flight, set())
         self.assertEqual(self.target_store.get_rows("TB_LATE"), [])
+
+    # --- 테이블 잠금: 서비스와 재처리 도구가 같은 테이블을 동시에 처리하지 않음 ---
+    def test_sync_skips_table_while_another_program_holds_its_lock(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_plain_table(now)
+        before = mu.get_last_sync_time("TB_P", rss.file_update_lock)
+        with mu.table_run_lock("TB_P") as held:
+            self.assertTrue(held)
+            with self.assertLogs(level="WARNING") as logs:
+                rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        info = rss.cycle_status["tables"]["TB_P"]
+        self.assertEqual(info["status"], "pending")
+        self.assertIn("재처리 도구", info["message"])
+        self.assertTrue(any("재처리 도구" in line for line in logs.output))
+        self.assertEqual(info["consecutive_failures"], 0)  # 실패로 세지 않음
+        self.assertEqual(self.target_store.get_rows("TB_P"), [])
+        self.assertEqual(mu.get_last_sync_time("TB_P", rss.file_update_lock), before)
+        rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)  # 잠금이 풀리면 다음 회차에 처리
+        self.assertEqual(rss.cycle_status["tables"]["TB_P"]["status"], "success")
+        self.assertEqual([r["ID"] for r in self.target_store.get_rows("TB_P")], [1])
+
+    def test_reconcile_waits_for_next_time_while_table_is_locked(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_late_commit_table(now, pks=["ID"])
+        old_rec = (now - timedelta(hours=2)).isoformat()
+        with open(self.reconcile_path, "w", encoding="utf-8") as f:
+            json.dump({"TB_LATE": old_rec}, f)
+        blocker = threading.Event()
+        rss.RECONCILE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            rss.RECONCILE_EXECUTOR.submit(blocker.wait, 5)  # 재조정을 대기열에 묶어 둠
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+            with mu.table_run_lock("TB_LATE") as held:  # 재조정이 시작될 때 재처리 도구가 잡고 있는 상황
+                self.assertTrue(held)
+                blocker.set()
+                rss.RECONCILE_EXECUTOR.shutdown(wait=True)
+        finally:
+            blocker.set()
+            rss.RECONCILE_EXECUTOR = None
+        info = rss.cycle_status["tables"]["TB_LATE"]
+        self.assertEqual((info["status"], info["message"]), ("no_data", "변경 데이터 없음"))
+        self.assertNotIn("last_reconcile", info)
+        self.assertEqual(rss._reconcile_in_flight, set())
+        self.assertEqual(self.target_store.get_rows("TB_LATE"), [])  # 재조정 안 함
+        with open(self.reconcile_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["TB_LATE"], old_rec)  # 시각 미기록 -> 다음에 다시 실행
+        rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)  # 잠금이 풀린 뒤
+        self.assertEqual([r["ID"] for r in self.target_store.get_rows("TB_LATE")], [1])
+
+    def test_reprocess_refuses_while_table_locked_even_with_force(self):
+        rp = self._reprocess_setup(datetime.now().replace(microsecond=0), enabled=False)
+        with mu.table_run_lock("TB_RP") as held:
+            self.assertTrue(held)
+            code, out = self._rp(rp, "--run", "1", "--force")
+        self.assertEqual(code, 1)
+        self.assertIn("처리하고 있습니다", out)
+        self.assertEqual(self._target_ids(), [])
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.skipped_ranges_path), "reprocessed_ranges.jsonl")))
+        self.assertEqual(self._rp(rp, "--run", "1")[0], 0)  # 잠금이 풀리면 실행됨
+        self.assertEqual(self._target_ids(), [1, 2])
 
     def test_reconcile_drops_only_unhealthy_connection(self):
         now = datetime.now().replace(microsecond=0)

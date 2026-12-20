@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from config import LAST_SYNC_TIME_FILE
 from database import get_table_columns, cx_Oracle
@@ -159,6 +160,51 @@ def update_last_sync_time(table_name, sync_time, lock):
             atomic_write_json(LAST_SYNC_TIME_FILE, times, encoding='utf-8', indent=4)
         except Exception as e:
             logging.error(f"Time save failed: {e}")
+
+
+# 서비스와 재처리 도구가 함께 쓰는 테이블별 잠금 파일 폴더
+TABLE_LOCK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "locks")
+
+
+@contextmanager
+def table_run_lock(table_name):
+    """서비스와 재처리 도구가 같은 테이블을 동시에 처리하지 않도록 테이블별 잠금 파일을 겁니다.
+    잠금을 얻으면 True, 다른 프로그램이 잡고 있거나 잠금 파일을 열 수 없으면 False를 넘깁니다.
+    기다리지 않고 바로 돌아오며, 프로그램이 죽으면 운영체제가 잠금을 풉니다."""
+    safe_name = re.sub(r"[^A-Za-z0-9_.$#-]", "_", str(table_name).upper())
+    path = os.path.join(TABLE_LOCK_DIR, f"{safe_name}.lock")
+    try:
+        os.makedirs(TABLE_LOCK_DIR, exist_ok=True)
+        lock_file = open(path, "a+b")
+    except OSError as e:
+        logging.error(f"[{table_name}] 테이블 잠금 파일을 열지 못했습니다: {path} ({e})")
+        yield False
+        return
+    locked = False
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            locked = False
+        yield locked
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        lock_file.close()
 
 
 def _build_change_condition(col_name, bind_alias, col_type_upper):

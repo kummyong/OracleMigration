@@ -36,6 +36,7 @@ from migration_utils import (
     get_last_sync_time,
     is_connection_error,
     migrate,
+    table_run_lock,
     update_last_sync_time,
 )
 
@@ -892,10 +893,16 @@ def _maybe_start_reconcile(table_config, sync_start_time, source_pool, target_po
                         if info.get("status") == "reconciling":
                             info["message"] = f"재조정 중 {r_start:%m-%d %H:%M}~{r_end:%m-%d %H:%M}"
 
-                rec_result = reconcile_table(
-                    table_config, sync_start_time, source_pool, target_pool,
-                    on_start=_mark_started, rec_start=rec_start,
-                )
+                with table_run_lock(table_name) as locked:
+                    if locked:
+                        rec_result = reconcile_table(
+                            table_config, sync_start_time, source_pool, target_pool,
+                            on_start=_mark_started, rec_start=rec_start,
+                        )
+                if not locked:
+                    # 재처리 도구가 이 테이블을 처리 중이면 이번 재조정은 건너뜀 (시각 미기록 -> 다음에 다시 실행)
+                    logging.info(f"[{table_name}] 재처리 도구가 이 테이블을 처리 중이라 재조정을 다음에 다시 시도합니다.")
+                    ran = False
         finally:
             if rec_result is None and shutdown_event.is_set():
                 suffix = "중단(서비스 종료)"
@@ -930,8 +937,8 @@ def _maybe_start_reconcile(table_config, sync_start_time, source_pool, target_po
                 info.update({"status": orig_status, "message": orig_msg})
 
 
-def sync_single_table(table_config, sync_start_time, source_pool=None, target_pool=None):
-    """단일 테이블 동기화 작업을 수행하고 대시보드용 상태를 업데이트합니다."""
+def _run_incremental(table_config, sync_start_time, source_pool=None, target_pool=None):
+    """단일 테이블 증분 동기화를 수행하고 대시보드용 상태를 업데이트합니다. 테이블 잠금을 잡은 상태에서 부릅니다."""
     table_name = table_config["table_name"]
     start_op_time = time.monotonic()
 
@@ -1044,6 +1051,21 @@ def sync_single_table(table_config, sync_start_time, source_pool=None, target_po
 
         logging.debug(f"[{table_name}] 테이블 작업 종료.")
 
+
+def sync_single_table(table_config, sync_start_time, source_pool=None, target_pool=None):
+    """단일 테이블 동기화 작업을 수행하고 대시보드용 상태를 업데이트합니다.
+    재처리 도구와 같은 테이블을 동시에 처리하지 않도록 테이블 잠금을 잡고, 잡지 못하면 이번 회차는 건너뜁니다."""
+    table_name = table_config["table_name"]
+    with table_run_lock(table_name) as locked:
+        if locked:
+            _run_incremental(table_config, sync_start_time, source_pool, target_pool)
+    if not locked:
+        logging.warning(f"[{table_name}] 재처리 도구가 이 테이블을 처리 중이라 이번 회차는 건너뜁니다.")
+        with cycle_status_lock:
+            cycle_status["tables"][table_name].update(
+                {"status": "pending", "message": "재처리 도구가 처리 중이라 이번 회차는 건너뜀 (끝나면 다음 회차에 이어서 처리)"}
+            )
+        return
     _maybe_start_reconcile(table_config, sync_start_time, source_pool, target_pool)
 
 
