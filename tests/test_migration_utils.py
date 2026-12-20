@@ -1,6 +1,7 @@
 import unittest
 from datetime import datetime, timedelta
 import types
+from unittest import mock
 
 import migration_utils as mu
 
@@ -97,6 +98,56 @@ class FakeSourceConn:
 
     def cursor(self):
         return FakeSourceCursor(self._rows, self._columns)
+
+
+class SlicedSourceCursor:
+    """조회 조건(시작~끝)에 맞는 행만 돌려주고, 구간마다 fetchmany에 요청한 크기를 기록합니다."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.description = [(c,) for c in conn.columns]
+        self.arraysize = 0
+        self._rows, self._idx = [], 0
+
+    def execute(self, query, params):
+        if "MIN(" in query.upper():
+            raise RuntimeError("probe not supported in this fake")  # 사전 탐색은 생략시키고 구간을 하나씩 돌게 함
+        start, end = params[0], params[1]
+        self._rows = [r for r in self.conn.rows if start <= r[1] < end]
+        self._idx = 0
+        self.conn.arraysizes.append(self.arraysize)
+        self.conn.fetches.append([])
+
+    def fetchmany(self, size):
+        self.conn.fetches[-1].append(size)
+        chunk = self._rows[self._idx : self._idx + size]
+        self._idx += len(chunk)
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class SlicedSourceConn:
+    def __init__(self, rows, columns):
+        self.rows, self.columns = rows, columns
+        self.fetches, self.arraysizes = [], []
+
+    def cursor(self):
+        return SlicedSourceCursor(self)
+
+
+def _rows_per_slice(counts, base=datetime(2026, 2, 1)):
+    """구간(1시간)마다 counts에 적힌 개수만큼 행을 만듭니다."""
+    rows, n = [], 0
+    for hour, count in enumerate(counts):
+        for k in range(count):
+            n += 1
+            rows.append((n, base + timedelta(hours=hour, seconds=k)))
+    return rows
 
 
 class MigrationUtilsTests(unittest.TestCase):
@@ -491,6 +542,54 @@ class MigrationUtilsTests(unittest.TestCase):
             mu.get_table_columns = old_get_table_columns
             mu._load_data_merge = old_loader
         return captured
+
+    # --- 적재 묶음 크기 자동 조절 ---
+    def _migrate_recording_fetches(self, counts, fetchsize, seconds_per_chunk=0.0, first_chunk_seconds=None):
+        clock = [0.0]
+        calls = [0]
+
+        def loader(*args, **kwargs):
+            calls[0] += 1
+            clock[0] += first_chunk_seconds if (calls[0] == 1 and first_chunk_seconds is not None) else seconds_per_chunk
+            return len(args[4]), 0
+
+        conn = SlicedSourceConn(_rows_per_slice(counts), ["ID", "EVENT_TIME"])
+        start = datetime(2026, 2, 1)
+        with mock.patch.object(mu, "cx_Oracle", None), \
+                mock.patch.object(mu, "get_table_columns", lambda *_: []), \
+                mock.patch.object(mu, "_load_data_merge", loader), \
+                mock.patch.object(mu, "time", types.SimpleNamespace(monotonic=lambda: clock[0])):
+            result = mu.migrate(
+                table_name="TB",
+                p_keys=["ID"],
+                date_column_name="EVENT_TIME",
+                fetchsize=fetchsize,
+                start_date=start,
+                end_date=start + timedelta(hours=len(counts)),
+                source_conn=conn,
+                target_conn=object(),
+            )
+        return result, conn
+
+    def test_fetch_size_carries_over_to_next_slice_and_never_exceeds_start(self):
+        # 첫 묶음이 10초 걸려 500으로 줄고, 그다음은 빨라 750으로 다시 큽니다.
+        # 다음 구간은 750에서 이어서 시작하고, 다시 키울 때도 처음 크기 1000을 넘지 않습니다(1125가 아님).
+        result, conn = self._migrate_recording_fetches([1500, 1500], fetchsize=1000, first_chunk_seconds=10.0)
+        self.assertEqual(result["processed"], 3000)
+        self.assertEqual(conn.fetches, [[1000, 500, 750], [750, 1000, 1000]])
+        self.assertEqual(conn.arraysizes, [1000, 750])
+
+    def test_small_leftover_chunk_does_not_shrink_fetch_size(self):
+        # 구간 끝에 남은 1행은 속도를 재기에 부족하므로 크기를 줄이지 않습니다.
+        result, conn = self._migrate_recording_fetches([1001, 1001], fetchsize=1000)
+        self.assertEqual(result["processed"], 2002)
+        self.assertEqual(conn.fetches, [[1000, 1000, 1000], [1000, 1000, 1000]])
+
+    def test_slow_chunk_still_shrinks_fetch_size(self):
+        # 묶음마다 10초(목표 5초 초과)가 걸리면, 덜 찬 묶음이라도 크기를 줄입니다.
+        result, conn = self._migrate_recording_fetches([1300], fetchsize=1000, seconds_per_chunk=10.0)
+        self.assertEqual(result["processed"], 1300)
+        self.assertEqual(conn.fetches, [[1000, 500, 250]])
 
     def test_no_pk_ignores_hint_index_column_to_match_delete_range(self):
         # PK 없는 테이블: DELETE는 날짜 조건만 쓰므로 SELECT에도 힌트 조건이 붙으면 안 됩니다(데이터 유실 방지).

@@ -411,6 +411,9 @@ def migrate(
         except Exception as probe_err:
             logging.debug(f"[{table_name}] MIN/MAX 사전 탐색 생략 (일반 슬라이스 순회로 전환): {probe_err}")
 
+    # 자율 주행 청킹 (Adaptive Chunking): 같은 호출 안에서는 구간이 바뀌어도 앞 구간에서 조절한 크기를 이어서 씁니다.
+    current_fetchsize = fetchsize
+
     # 3. 시간 쪼개기 루프 시작
     while current_start < effective_end:
         current_slice_end = min(current_start + slice_delta, effective_end)
@@ -444,7 +447,7 @@ def migrate(
 
             query = f'SELECT {hint_clause}{sel_clause} FROM {quoted_table} WHERE {where} ORDER BY "{safe_date_col}"'
 
-            s_cur.arraysize = min(fetchsize, 20000)
+            s_cur.arraysize = min(current_fetchsize, 20000)
 
             try:
                 s_cur.execute(query, params)
@@ -456,8 +459,6 @@ def migrate(
                     col_map = {c.upper(): i for i, c in enumerate(cols)}
                     date_idx = col_map[safe_date_col.upper()]
 
-                # 자율 주행 청킹 (Adaptive Chunking) 초기화
-                current_fetchsize = fetchsize
                 slice_errors = 0
                 use_auto_commit = bool(p_keys)
 
@@ -492,14 +493,17 @@ def migrate(
                     duration = max(t_chunk_end - t_chunk_start, 0.1)
                     rows_per_sec = len(rows) / duration
 
-                    # 목표 시간 5초에 맞춘 다음 fetchsize 계산
-                    ideal_fetchsize = int(len(rows) * (5.0 / duration))
-                    # 급격한 변화 방지 (±50% 제한) 및 범위 제한 (100 ~ 100,000)
-                    next_fetchsize = max(min(ideal_fetchsize, current_fetchsize * 1.5), current_fetchsize * 0.5)
-                    current_fetchsize = int(max(min(next_fetchsize, 100000), 100))
-                    s_cur.arraysize = min(current_fetchsize, 20000)
+                    # 덜 찬 묶음(구간 끝에 남은 행)은 속도를 재기에 부족하므로, 목표 시간 5초를 넘긴 경우에만 조절합니다.
+                    if len(rows) >= current_fetchsize or duration > 5.0:
+                        # 목표 시간 5초에 맞춘 다음 fetchsize 계산
+                        ideal_fetchsize = int(len(rows) * (5.0 / duration))
+                        # 급격한 변화 방지 (±50% 제한) 및 범위 제한 (100 ~ 처음 크기 fetchsize)
+                        # 시험 DB에서 큰 묶음(15000행 이상)이 더 빠르지 않아(묶음 하나씩 재면 오히려 느림), 다시 키울 때도 처음 크기보다 키우지 않습니다.
+                        next_fetchsize = max(min(ideal_fetchsize, current_fetchsize * 1.5), current_fetchsize * 0.5)
+                        current_fetchsize = int(max(min(next_fetchsize, fetchsize), 100))
+                        s_cur.arraysize = min(current_fetchsize, 20000)
 
-                    logging.debug(f"[{table_name}] 처리 속도: {rows_per_sec:.1f} row/s, 다음 Fetch Size: {current_fetchsize}")
+                        logging.debug(f"[{table_name}] 처리 속도: {rows_per_sec:.1f} row/s, 다음 Fetch Size: {current_fetchsize}")
 
                     # 청크 단위 UI 진행률 업데이트 (슬라이스 완료 아님)
                     if update_callback:
