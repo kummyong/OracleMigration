@@ -79,7 +79,7 @@ HTML_TEMPLATE = """
                 if (!confirm(`테이블 ${{tableName}}을(를) ${{action === 'stop' ? '중지' : '재개'}}하시겠습니까?`)) return;
                 try {{
                     const url = `/api/toggle?table=${{encodeURIComponent(tableName)}}&action=${{encodeURIComponent(action)}}`;
-                    const response = await fetch(url, {{ method: 'POST' }});
+                    const response = await fetch(url, {{ method: 'POST', headers: {{ 'X-Sync-Dashboard': '1' }} }});
                     const result = await response.json();
                     if (result.success) {{
                         location.reload();
@@ -95,7 +95,7 @@ HTML_TEMPLATE = """
                 const msg = action === 'start_all' ? '전체 서비스를 시작하시겠습니까?' : '전체 서비스를 중지하시겠습니까?';
                 if (!confirm(msg)) return;
                 try {{
-                    const response = await fetch(`/api/global?action=${{encodeURIComponent(action)}}`, {{ method: 'POST' }});
+                    const response = await fetch(`/api/global?action=${{encodeURIComponent(action)}}`, {{ method: 'POST', headers: {{ 'X-Sync-Dashboard': '1' }} }});
                     const result = await response.json();
                     if (result.success) {{
                         location.reload();
@@ -114,7 +114,7 @@ HTML_TEMPLATE = """
                     return;
                 }}
                 try {{
-                    const response = await fetch(`/api/set_interval?value=${{encodeURIComponent(val)}}`, {{ method: 'POST' }});
+                    const response = await fetch(`/api/set_interval?value=${{encodeURIComponent(val)}}`, {{ method: 'POST', headers: {{ 'X-Sync-Dashboard': '1' }} }});
                     const result = await response.json();
                     if (result.success) {{
                         alert('동기화 주기가 변경되었습니다.');

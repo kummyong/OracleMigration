@@ -4,6 +4,9 @@ import os
 # 스크립트 위치 기준 절대 경로 설정
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# 운영에서는 SYNC_ENV=production 으로 실행하세요. 이때 아래 6개 접속 정보 환경 변수
+# (SOURCE_DB_USER/PASSWORD/DSN, TARGET_DB_USER/PASSWORD/DSN)가 하나라도 없으면 서비스가 시작하지 않습니다.
+
 # Source DB 설정 (환경 변수 주입 권장)
 SOURCE_DB_CONFIG = {
     'user': os.getenv('SOURCE_DB_USER', 'YOUR_USER'),

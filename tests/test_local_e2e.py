@@ -1205,6 +1205,83 @@ class LocalE2ETests(unittest.TestCase):
         self.assertIn("날짜 컬럼을 찾지 못해", cfgs["TB_NO_DATE"]["description"])
         self.assertTrue(any("TB_NO_DATE" in line and "꺼진 상태로 추가" in line for line in logs.output))
 
+    CRED_VARS = ("SOURCE_DB_USER", "SOURCE_DB_PASSWORD", "SOURCE_DB_DSN", "TARGET_DB_USER", "TARGET_DB_PASSWORD", "TARGET_DB_DSN")
+
+    def _env_without_credentials(self, **extra):
+        env = {k: v for k, v in os.environ.items() if k not in self.CRED_VARS and k != "SYNC_ENV"}
+        env.update(extra)
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def test_production_mode_refuses_missing_credentials(self):
+        with self._env_without_credentials(SYNC_ENV=" Production ", SOURCE_DB_PASSWORD="s3cret-value", TARGET_DB_USER="  "):
+            with self.assertLogs(level="CRITICAL") as logs:
+                self.assertFalse(rss.check_credentials_env())
+        text = "\n".join(logs.output)
+        for name in ("SOURCE_DB_USER", "SOURCE_DB_DSN", "TARGET_DB_USER", "TARGET_DB_PASSWORD", "TARGET_DB_DSN"):
+            self.assertIn(name, text)
+        self.assertNotIn("SOURCE_DB_PASSWORD", text)  # 있는 변수는 빠진 목록에 없음
+        self.assertNotIn("s3cret-value", text)  # 값은 로그에 남기지 않음
+
+    def test_production_mode_starts_with_all_credentials(self):
+        with self._env_without_credentials(SYNC_ENV="prod", **{k: "x" for k in self.CRED_VARS}):
+            with self.assertNoLogs(level="WARNING"):
+                self.assertTrue(rss.check_credentials_env())
+
+    def test_development_mode_keeps_config_defaults(self):
+        with self._env_without_credentials():
+            with self.assertLogs(level="INFO") as logs:
+                self.assertTrue(rss.check_credentials_env())
+        self.assertIn("SOURCE_DB_PASSWORD", "\n".join(logs.output))
+
+    def _start_api(self):
+        with rss.cycle_status_lock:
+            rss.cycle_status = {"last_updated": "t", "tables": {
+                "TB_USERS": {"status": "success", "message": "성공", "enabled": True, "consecutive_failures": 0}}}
+        with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
+            json.dump([{"table_name": "TB_USERS", "enabled": True, "primary_keys": ["ID"], "date_column": "D"}], f)
+        generate_html_dashboard(rss.cycle_status, rss.SYNC_INTERVAL_SECONDS, self.dashboard_path, rss.SERVICE_RUNNING)
+        server = HTTPServer(("127.0.0.1", 0), rss.DashboardAPIHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def _call(self, port, path, method="GET", headers=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req) as resp:
+                return resp.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def test_api_requires_dashboard_header(self):
+        port = self._start_api()
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self._call(port, "/api/global?action=stop_all", "POST"), 403)
+            self.assertEqual(self._call(port, "/api/toggle?table=TB_USERS&action=stop", "POST", {"X-Sync-Dashboard": "0"}), 403)
+        self.assertTrue(rss.SERVICE_RUNNING)
+        self.assertTrue(rss.cycle_status["tables"]["TB_USERS"]["enabled"])
+        # 다른 출처 브라우저의 사전 확인(OPTIONS)은 지원하지 않으므로 헤더를 붙인 요청이 브라우저에서 막힘
+        self.assertEqual(self._call(port, "/api/global?action=stop_all", "OPTIONS"), 501)
+        self.assertEqual(self._call(port, "/api/toggle?table=TB_USERS&action=stop", "POST", {"X-Sync-Dashboard": "1"}), 200)
+        self.assertFalse(rss.cycle_status["tables"]["TB_USERS"]["enabled"])
+
+    def test_api_rejects_unknown_host(self):
+        port = self._start_api()
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self._call(port, "/dashboard.html", headers={"Host": f"evil.example:{port}"}), 403)
+            self.assertEqual(self._call(port, "/api/global?action=stop_all", "POST",
+                                        {"Host": "rebind.example", "X-Sync-Dashboard": "1"}), 403)
+        self.assertTrue(rss.SERVICE_RUNNING)
+        self.assertEqual(self._call(port, "/dashboard.html", headers={"Host": f"LOCALHOST:{port}"}), 200)
+        self.assertEqual(self._call(port, "/dashboard.html"), 200)
+
+    def test_dashboard_buttons_send_api_header(self):
+        generate_html_dashboard({"last_updated": "t", "tables": {}}, 30, self.dashboard_path, True)
+        with open(self.dashboard_path, encoding="utf-8") as f:
+            html_text = f.read()
+        self.assertEqual(html_text.count("method: 'POST', headers: { 'X-Sync-Dashboard': '1' }"), 3)
+
     def test_reconcile_drops_only_unhealthy_connection(self):
         now = datetime.now().replace(microsecond=0)
         cfg = self._setup_late_commit_table(now, pks=["ID"])
@@ -1342,7 +1419,7 @@ class LocalE2ETests(unittest.TestCase):
             self.assertIn("TB_USERS", html)
 
         # 2. Toggle table stop via POST -> check JSON persistence and HTML XSS escaping
-        req = urllib.request.Request(f"{base_url}/api/toggle?table=TB_USERS&action=stop", method="POST")
+        req = urllib.request.Request(f"{base_url}/api/toggle?table=TB_USERS&action=stop", method="POST", headers={"X-Sync-Dashboard": "1"})
         with urllib.request.urlopen(req) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(res["success"])
@@ -1354,7 +1431,7 @@ class LocalE2ETests(unittest.TestCase):
             self.assertIn("중지됨", f.read())
 
         # 3. Change sync interval via POST -> check service_config.json persistence
-        req = urllib.request.Request(f"{base_url}/api/set_interval?value=45", method="POST")
+        req = urllib.request.Request(f"{base_url}/api/set_interval?value=45", method="POST", headers={"X-Sync-Dashboard": "1"})
         with urllib.request.urlopen(req) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(res["success"])
@@ -1365,7 +1442,7 @@ class LocalE2ETests(unittest.TestCase):
         self.assertEqual(svc_cfg["sync_interval"], 45)
 
         # 4. Global stop_all via POST -> check service_config.json persistence
-        req = urllib.request.Request(f"{base_url}/api/global?action=stop_all", method="POST")
+        req = urllib.request.Request(f"{base_url}/api/global?action=stop_all", method="POST", headers={"X-Sync-Dashboard": "1"})
         with urllib.request.urlopen(req) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(res["success"])

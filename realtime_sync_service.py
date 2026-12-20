@@ -96,6 +96,19 @@ RECONCILE_MAX_WORKERS = 1
 CLOCK_TOLERANCE_MINUTES = 5
 # date_column이 없거나 자동 설정의 자리표시(CHECK_ME)인 테이블에 대시보드에 보일 안내
 DATE_COLUMN_MISSING_MESSAGE = "날짜 컬럼 미설정 - tables_config.json의 date_column을 지정한 뒤 재시작하세요"
+# 운영 모드(SYNC_ENV=production 또는 prod)에서 반드시 환경 변수로 받아야 하는 접속 정보
+REQUIRED_CREDENTIAL_ENV_VARS = (
+    "SOURCE_DB_USER",
+    "SOURCE_DB_PASSWORD",
+    "SOURCE_DB_DSN",
+    "TARGET_DB_USER",
+    "TARGET_DB_PASSWORD",
+    "TARGET_DB_DSN",
+)
+# 대시보드 API는 이 헤더가 있는 POST만 받습니다(다른 사이트가 브라우저로 몰래 보내는 요청 차단).
+API_CLIENT_HEADER = "X-Sync-Dashboard"
+# 대시보드 API가 받는 Host 이름(포트 제외). 다른 이름으로 들어온 요청(DNS 리바인딩)은 거부합니다.
+ALLOWED_API_HOSTS = {"127.0.0.1", "localhost"}
 SKIP_SOURCE_VALIDATION = True # 소스 DB 설정 검증 생략 여부 (PK가 None인 테이블만 조회)
 # ------------------------ #
 
@@ -378,6 +391,19 @@ def _skip_failed_range(table_name, start_dt, sync_start_time, error_count, reaso
     return True
 
 
+def check_credentials_env():
+    """운영 모드(SYNC_ENV=production/prod)면 접속 정보 환경 변수가 모두 있는지 확인합니다. 시작해도 되면 True를 반환합니다."""
+    missing = [name for name in REQUIRED_CREDENTIAL_ENV_VARS if not os.environ.get(name, "").strip()]
+    if os.environ.get("SYNC_ENV", "").strip().lower() in ("production", "prod"):
+        if missing:
+            logging.critical(f"운영 모드인데 접속 정보 환경 변수가 없습니다: {', '.join(missing)}. config.py 기본값으로 대신하지 않고 서비스를 시작하지 않습니다.")
+            return False
+        return True
+    if missing:
+        logging.info(f"개발 모드(SYNC_ENV 미설정): 환경 변수가 없는 접속 정보는 config.py 값을 씁니다: {', '.join(missing)}")
+    return True
+
+
 def setup_logging():
     """로그 설정을 초기화합니다. 콘솔과 자정 기준 일별 로테이션 파일에 로그를 남깁니다."""
     log_dir = os.path.join(SCRIPT_DIR, "logs")
@@ -513,15 +539,33 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"success": False, "message": "Not found"})
 
+    def _reject_if_bad_host(self):
+        """Host 이름이 127.0.0.1·localhost가 아니면 403으로 응답하고 True를 반환합니다(DNS 리바인딩 차단)."""
+        host = self.headers.get("Host") or ""
+        hostname = host.split(":")[0].strip().lower()
+        if hostname in ALLOWED_API_HOSTS:
+            return False
+        logging.warning(f"[API] 허용되지 않은 Host의 요청을 거부했습니다: {host!r} {self.command} {self.path!r}")
+        self._send_json(403, {"success": False, "message": "Forbidden host"})
+        return True
+
     def do_POST(self):
+        if self._reject_if_bad_host():
+            return
         parsed_path = urlparse(self.path)
         if parsed_path.path.startswith("/api/"):
+            if self.headers.get(API_CLIENT_HEADER) != "1":
+                logging.warning(f"[API] {API_CLIENT_HEADER} 헤더가 없는 요청을 거부했습니다: {self.path!r}")
+                self._send_json(403, {"success": False, "message": f"Missing {API_CLIENT_HEADER} header"})
+                return
             self._handle_api_route(parsed_path)
         else:
             self.send_response(404)
             self.end_headers()
 
     def do_GET(self):
+        if self._reject_if_bad_host():
+            return
         parsed_path = urlparse(self.path)
         if parsed_path.path.startswith("/api/"):
             self.send_response(405)
@@ -1153,6 +1197,8 @@ def _handle_shutdown_signal(signum, _frame):
 
 if __name__ == "__main__":
     setup_logging()
+    if not check_credentials_env():
+        raise SystemExit(1)
     signal.signal(signal.SIGINT, _handle_shutdown_signal)
     signal.signal(signal.SIGTERM, _handle_shutdown_signal)
     try:
