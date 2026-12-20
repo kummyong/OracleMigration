@@ -15,6 +15,7 @@ Oracle DB에서 다른 Oracle DB로 바뀐 데이터를 주기적으로 옮기�
 - `database.py`: DB 연결과 연결 풀, DB 현재 시각 조회
 - `dashboard_generator.py`: 대시보드 HTML 생성
 - `init_config.py`: `tables_config.json` 자동 생성
+- `reprocess_skipped.py`: 건너뛴 구간 다시 처리 도구
 - `config.py`: 접속 정보 파일(`config.py.example`을 복사해 만들며, git에 올리지 않음)
 - `dev_tools/`: 시험용 DB와 데이터 스크립트, `docker-compose.yml`
 - `tests/`: 시험 코드
@@ -30,7 +31,7 @@ Oracle DB에서 다른 Oracle DB로 바뀐 데이터를 주기적으로 옮기�
 7. 저장 지점(`last_sync.json`)은 그 회차에 오류가 하나도 없을 때만 옮깁니다. 옮길 위치는 읽은 데이터 중 가장 늦은 `date_column` 값이고, 새 데이터가 없으면 회차 기준 시각입니다. 저장 지점이 없으면 지금부터 `3`일 전부터 읽습니다. 저장 지점이 DB 현재 시각보다 `5`분 넘게 미래이면 잘못된 값으로 보고 `3`일 전부터 다시 읽습니다.
 8. 재조정 스캔(reconcile)으로 안전 마진보다 늦게 반영된 행을 잡습니다. 기본 키가 있는 테이블은 기본 `60`분마다 최근 `3`시간을 다시 읽습니다. 테이블별로 `reconcile_interval_minutes`(`0`이면 끔), `reconcile_lookback_hours`로 바꿀 수 있습니다. 기본 키가 없는 테이블은 부하가 커서 기본으로 꺼져 있습니다. 재조정은 별도 작업자 `1`개가 돌립니다. 마지막 재조정 시각은 `last_reconcile.json`에 저장합니다. 처음에는 테이블 이름에 따라 시각을 흩어 한꺼번에 몰리지 않게 합니다.
 9. 실패 처리입니다. 연결 오류는 다음 회차에 다시 시도하며 건너뛰지 않습니다. 그 밖의 오류가 같은 테이블에서 `3`회 이상 연속으로 나고, 첫 실패 후 `30`분이 지나면 그 구간을 건너뜁니다(서킷 브레이커).
-10. 구간을 건너뛸 때는 먼저 `logs/skipped_ranges.jsonl`에 한 줄을 기록합니다. 디스크에 저장된 것을 확인한 뒤에만 저장 지점을 옮기고 상태를 "영구 실패"로 바꿉니다. 기록 항목은 `recorded_at`, `table_name`, `skipped_from`, `skipped_to`, `error_count`, `reason`입니다. 기록에 실패하면 건너뛰지 않고 저장 지점을 그대로 둔 채 다음 회차에 다시 시도합니다. 이때 대시보드에 "구간 건너뛰기 보류"가 보입니다. `SYNC_ALERT_WEBHOOK_URL`이 있으면 같은 내용을 JSON으로 POST 전송합니다(제한 시간 `5`초).
+10. 구간을 건너뛸 때는 먼저 `logs/skipped_ranges.jsonl`에 한 줄을 기록합니다. 디스크에 저장된 것을 확인한 뒤에만 저장 지점을 옮기고 상태를 "영구 실패"로 바꿉니다. 기록 항목은 `recorded_at`, `table_name`, `skipped_from`, `skipped_to`, `error_count`, `reason`입니다. 기록에 실패하면 건너뛰지 않고 저장 지점을 그대로 둔 채 다음 회차에 다시 시도합니다. 이때 대시보드에 "구간 건너뛰기 보류"가 보입니다. `SYNC_ALERT_WEBHOOK_URL`이 있으면 같은 내용을 JSON으로 POST 전송합니다(제한 시간 `5`초). 원인을 고친 뒤 `reprocess_skipped.py`로 다시 옮길 수 있습니다(4장의 7번 참고).
 11. `date_column`이 없거나 비었거나 `CHECK_ME`인 테이블은 `enabled`가 참이어도 실행하지 않고 중지 상태로 둡니다. 대시보드에 안내 문구를 보여 줍니다. 대시보드에서 [재개]를 눌러도 다음 회차에 다시 중지됩니다. 날짜 컬럼을 지정하고 서비스를 다시 시작해야 합니다.
 
 ## 3. 설정
@@ -112,6 +113,19 @@ python realtime_sync_service.py
 
 5. 같은 PC의 브라우저에서 `http://127.0.0.1:8081`을 열어 대시보드를 봅니다. 서버는 `127.0.0.1`에서만 열려 다른 PC에서는 접속할 수 없습니다. 화면은 동기화 주기마다 새로 고쳐집니다.
 6. 서비스를 멈출 때는 `Ctrl+C`를 누릅니다. 진행 중인 작업을 정리하고 멈춥니다.
+7. 건너뛴 구간을 다시 처리할 때는 원인을 고친 뒤 `reprocess_skipped.py`로 `logs/skipped_ranges.jsonl`의 구간을 다시 옮깁니다. 서비스가 같은 테이블을 동시에 처리하면 오래된 값으로 덮어쓸 수 있으므로, 대시보드에서 그 테이블을 [중지]했거나 [전체 중지]한 경우에만 실행됩니다. 진행 중인 회차가 끝난 뒤 실행하고, 서비스가 꺼져 있으면 `--force`를 붙입니다.
+
+```powershell
+python reprocess_skipped.py --list
+python reprocess_skipped.py --run 1
+```
+
+- `python reprocess_skipped.py --list`: 건너뛴 구간 목록을 번호와 함께 보여 주고, 각 구간의 상태를 `미처리` 또는 `처리 완료`로 보여 줍니다.
+- `python reprocess_skipped.py --run 번호`: 그 번호의 구간을 다시 옮깁니다. 옮기는 방식은 서비스와 같습니다(기본 키가 있으면 MERGE, 없으면 구간을 지우고 다시 넣습니다).
+- 이미 처리한 구간은 `--again`을 붙여야 다시 처리합니다.
+- 결과는 `logs/reprocessed_ranges.jsonl`에 남습니다. 오류가 나면 그 구간은 `미처리`로 남으므로, 원인을 고친 뒤 다시 실행합니다. 저장 지점(`last_sync.json`)은 바꾸지 않습니다.
+- 운영 모드(`SYNC_ENV`)의 접속 정보 확인은 서비스와 같습니다.
+- 종료 코드: `0` 성공, `1` 실패 또는 거절, `2` 번호가 범위 밖입니다.
 
 ## 5. 대시보드와 API
 
@@ -138,12 +152,12 @@ API에는 비밀번호나 키가 없습니다. 같은 PC에서만 열리는 것�
 - 원본에서 지운 행은 대상에서 지워지지 않습니다.
 - `date_column` 값을 바꾸지 않은 수정은 찾지 못합니다.
 - 안전 마진과 재조정 범위(기본 `3`시간)보다 더 늦게 반영된 행은 놓칠 수 있습니다. 기본 키 없는 테이블은 재조정이 기본으로 꺼져 있어 안전 마진(`60`초)보다 늦게 반영된 행을 놓칠 수 있습니다.
-- 건너뛴 구간을 다시 처리하는 도구는 아직 없습니다. `logs/skipped_ranges.jsonl`의 구간을 보고 사람이 직접 다시 옮겨야 합니다.
+- 건너뛴 구간은 자동으로 다시 처리하지 않습니다. 원인을 고친 뒤 사람이 `reprocess_skipped.py`로 다시 옮겨야 합니다.
 - 테이블 구조(컬럼) 변경은 자동으로 맞추지 않습니다.
 
 ## 7. 시험
 
-가짜 DB 시험은 오라클 없이 실행합니다. 모두 `55`개입니다.
+가짜 DB 시험은 오라클 없이 실행합니다. 모두 `62`개입니다.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_migration_utils tests.test_local_e2e tests.repro_issue_fix_test
@@ -164,10 +178,10 @@ docker compose -f dev_tools/docker-compose.yml up -d
 - 건너뛸 구간을 먼저 기록하고, 기록에 성공했을 때만 저장 지점을 옮기게 했습니다.
 - 날짜 컬럼이 없는 테이블을 자동 설정에서 꺼 두고, 서비스에서도 실행하지 않게 했습니다.
 - 운영 모드(`SYNC_ENV`)의 접속 정보 확인과 대시보드 API 보호(헤더와 호스트 이름 확인)를 추가했습니다.
+- 건너뛴 구간을 다시 처리하는 도구(`reprocess_skipped.py`)를 추가했습니다.
 
 ## 9. 남은 과제
 
-- 건너뛴 구간을 다시 처리하는 도구
 - `SYNC_ENV`에 알 수 없는 값(오타 등)이 들어오면 경고 남기기
 - `realtime_sync_service.py`의 `sync_single_table` 함수(`300`줄 넘음) 나누기
 - 적재 묶음 크기 자동 조절이 구간마다 처음 값으로 돌아가 거의 조절되지 않는 문제

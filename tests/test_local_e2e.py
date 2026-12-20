@@ -1282,6 +1282,130 @@ class LocalE2ETests(unittest.TestCase):
             html_text = f.read()
         self.assertEqual(html_text.count("method: 'POST', headers: { 'X-Sync-Dashboard': '1' }"), 3)
 
+    def _reprocess_setup(self, now, pks=("ID",), enabled=False, service_running=True, target_rows=()):
+        """건너뛴 구간 1개(2시간 전~1시간 전)와 그 앞뒤 행을 가진 테이블을 만들고 다시 처리 도구를 돌려줍니다."""
+        import reprocess_skipped
+        pks = list(pks)
+        self.rp_start, self.rp_end = now - timedelta(hours=2), now - timedelta(hours=1)
+        rows = [
+            {"ID": 1, "VAL": "in1", "D": self.rp_start + timedelta(minutes=10)},
+            {"ID": 2, "VAL": "in2", "D": self.rp_end - timedelta(minutes=1)},
+            {"ID": 3, "VAL": "before", "D": self.rp_start - timedelta(minutes=1)},
+            {"ID": 4, "VAL": "after", "D": self.rp_end},
+        ]
+        self.source_store.create_table("TB_RP", ["ID", "VAL", "D"], pks=pks, rows=rows)
+        self.target_store.create_table("TB_RP", ["ID", "VAL", "D"], pks=pks, rows=list(target_rows))
+        with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
+            json.dump([{"table_name": "TB_RP", "enabled": enabled, "primary_keys": pks, "date_column": "D"}], f)
+        with open(self.service_cfg_path, "w", encoding="utf-8") as f:
+            json.dump({"service_running": service_running, "sync_interval": 30}, f)
+        self.assertTrue(rss.record_skipped_range("TB_RP", self.rp_start, self.rp_end, 3, "MAX_CONSECUTIVE_FAILURES_EXCEEDED"))
+        pools = {id(rss.SOURCE_DB_CONFIG): self.source_pool, id(rss.TARGET_DB_CONFIG): self.target_pool}
+        patcher = mock.patch.object(rss, "get_db_connection", lambda cfg: pools[id(cfg)].acquire())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return reprocess_skipped
+
+    def _rp(self, rp, *args, **env):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with self._env_without_credentials(**env), contextlib.redirect_stdout(buf):
+            code = rp.main(list(args))
+        return code, buf.getvalue()
+
+    def _target_ids(self):
+        return sorted(r["ID"] for r in self.target_store.tables["DB_TESTER.TB_RP"]["rows"])
+
+    def test_reprocess_copies_only_skipped_range_and_marks_done(self):
+        rp = self._reprocess_setup(datetime.now().replace(microsecond=0))
+        code, out = self._rp(rp, "--list")
+        self.assertEqual(code, 0)
+        self.assertIn("1. [미처리] TB_RP", out)
+        code, out = self._rp(rp, "--run", "1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("다시 처리 완료: 2건 처리, 오류 0건", out)
+        self.assertEqual(self._target_ids(), [1, 2])  # 구간 밖(3: 시작 전, 4: 끝 시각)은 옮기지 않음
+        self.assertIn("1. [처리 완료] TB_RP", self._rp(rp, "--list")[1])
+        code, out = self._rp(rp, "--run", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("--again", out)
+        self.assertEqual(self._rp(rp, "--run", "1", "--again")[0], 0)
+        self.assertFalse(os.path.exists(self.last_sync_path))  # 저장 지점은 건드리지 않음
+
+    def test_reprocess_refuses_while_table_may_be_running(self):
+        rp = self._reprocess_setup(datetime.now().replace(microsecond=0), enabled=True, service_running=True)
+        code, out = self._rp(rp, "--run", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("--force", out)
+        self.assertEqual(self._target_ids(), [])
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.skipped_ranges_path), "reprocessed_ranges.jsonl")))
+        self.assertEqual(self._rp(rp, "--run", "1", "--force")[0], 0)
+        self.assertEqual(self._target_ids(), [1, 2])
+
+    def test_reprocess_allowed_when_whole_service_stopped(self):
+        rp = self._reprocess_setup(datetime.now().replace(microsecond=0), enabled=True, service_running=False)
+        self.assertEqual(self._rp(rp, "--run", "1")[0], 0)
+        self.assertEqual(self._target_ids(), [1, 2])
+
+    def test_reprocess_with_load_errors_stays_pending(self):
+        rp = self._reprocess_setup(datetime.now().replace(microsecond=0))
+        self.target_store.fail_tables.add("DB_TESTER.TB_RP")
+        code, out = self._rp(rp, "--run", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("다시 처리 중 오류 2건", out)
+        self.assertIn("1. [미처리] TB_RP", self._rp(rp, "--list")[1])
+        with open(os.path.join(os.path.dirname(self.skipped_ranges_path), "reprocessed_ranges.jsonl"), encoding="utf-8") as f:
+            self.assertEqual(json.loads(f.readline())["errors"], 2)  # 실패한 시도도 기록은 남김
+        self.target_store.fail_tables.discard("DB_TESTER.TB_RP")  # 원인을 고친 뒤
+        self.assertEqual(self._rp(rp, "--run", "1")[0], 0)  # --again 없이 다시 할 수 있음
+        self.assertEqual(self._target_ids(), [1, 2])
+
+    def test_reprocess_pkless_table_replaces_only_the_range(self):
+        now = datetime.now().replace(microsecond=0)
+        stale = [{"ID": 9, "VAL": "stale", "D": now - timedelta(hours=2) + timedelta(minutes=5)},
+                 {"ID": 8, "VAL": "outside", "D": now - timedelta(minutes=30)}]
+        rp = self._reprocess_setup(now, pks=(), target_rows=stale)
+        self.assertEqual(self._rp(rp, "--run", "1")[0], 0)
+        self.assertEqual(self._target_ids(), [1, 2, 8])  # 구간 안의 옛 행(9)은 지우고 다시 넣음, 구간 밖(8)은 그대로
+
+    def test_reprocess_rejects_bad_number_and_missing_production_credentials(self):
+        rp = self._reprocess_setup(datetime.now().replace(microsecond=0))
+        code, out = self._rp(rp, "--run", "5")
+        self.assertEqual(code, 2)
+        self.assertIn("번호가 범위를 벗어났습니다. (1~1)", out)
+        with self.assertLogs(level="CRITICAL"):
+            self.assertEqual(self._rp(rp, "--run", "1", SYNC_ENV="production")[0], 1)
+        self.assertEqual(self._target_ids(), [])
+
+    def test_reprocess_guard_messages(self):
+        import reprocess_skipped
+        self.assertIn("건너뛴 구간 기록이 없습니다.", self._rp(reprocess_skipped, "--list")[1])
+        rp = self._reprocess_setup(datetime.now().replace(microsecond=0))
+        with open(self.skipped_ranges_path, "a", encoding="utf-8") as f:
+            f.write("{깨진 줄\n")
+        with self.assertLogs(level="WARNING"):
+            out = self._rp(rp, "--list")[1]
+        self.assertIn("1. [미처리] TB_RP", out)
+        self.assertNotIn("2.", out)
+        with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
+            json.dump([{"table_name": "TB_OTHER", "enabled": False, "primary_keys": ["ID"], "date_column": "D"}], f)
+        self.assertIn("tables_config.json에 없는 테이블입니다.", self._rp(rp, "--run", "1")[1])
+        with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
+            json.dump([{"table_name": "TB_RP", "enabled": False, "primary_keys": ["ID"], "date_column": "CHECK_ME"}], f)
+        self.assertIn("date_column이 지정되지 않아", self._rp(rp, "--run", "1")[1])
+        with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
+            json.dump([{"table_name": "TB_RP", "enabled": False, "primary_keys": ["ID"], "date_column": "D"}], f)
+
+        def broken(cfg):
+            raise RuntimeError("DPY-6005: cannot connect")
+
+        with mock.patch.object(rss, "get_db_connection", broken):
+            code, out = self._rp(rp, "--run", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("다시 처리하지 못했습니다: DPY-6005", out)
+        self.assertEqual(self._target_ids(), [])
+
     def test_reconcile_drops_only_unhealthy_connection(self):
         now = datetime.now().replace(microsecond=0)
         cfg = self._setup_late_commit_table(now, pks=["ID"])
