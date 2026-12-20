@@ -1233,6 +1233,21 @@ class LocalE2ETests(unittest.TestCase):
                 self.assertTrue(rss.check_credentials_env())
         self.assertIn("SOURCE_DB_PASSWORD", "\n".join(logs.output))
 
+    def test_unknown_sync_env_warns_and_runs_in_dev_mode(self):
+        with self._env_without_credentials(SYNC_ENV="produciton"):
+            with self.assertLogs(level="WARNING") as logs:
+                self.assertTrue(rss.check_credentials_env())  # 동작은 그대로 개발 모드
+        warnings = [r for r in logs.records if r.levelno == logging.WARNING]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("'produciton'", warnings[0].getMessage())
+        self.assertIn("production", warnings[0].getMessage())
+
+    def test_known_sync_env_values_do_not_warn(self):
+        for value in ("", "  ", "development", " DEV ", "dev"):
+            with self._env_without_credentials(SYNC_ENV=value):
+                with self.assertNoLogs(level="WARNING"):
+                    self.assertTrue(rss.check_credentials_env(), value)
+
     def _start_api(self):
         with rss.cycle_status_lock:
             rss.cycle_status = {"last_updated": "t", "tables": {

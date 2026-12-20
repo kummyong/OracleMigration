@@ -67,7 +67,7 @@ git에 포함되는 테이블 목록 설정 파일입니다. 주요 키는 다�
 | 이름 | 설명 |
 | --- | --- |
 | `SOURCE_DB_USER`, `SOURCE_DB_PASSWORD`, `SOURCE_DB_DSN`, `TARGET_DB_USER`, `TARGET_DB_PASSWORD`, `TARGET_DB_DSN` | 원본·대상 DB 접속 정보입니다. 없으면 `config.py`에 적힌 값을 씁니다. |
-| `SYNC_ENV` | `production` 또는 `prod`이면 운영 모드입니다. 위 `6`개 중 하나라도 없으면 없는 이름만 기록하고 시작하지 않습니다(종료 코드 `1`). 값은 기록하지 않습니다. 없으면 개발 모드로 지금처럼 동작합니다. |
+| `SYNC_ENV` | `production` 또는 `prod`이면 운영 모드입니다. 위 `6`개 중 하나라도 없으면 없는 이름만 기록하고 시작하지 않습니다(종료 코드 `1`). 값은 기록하지 않습니다. 없거나 `development`·`dev`이면 개발 모드입니다. 그 밖의 값(오타 등)이면 경고를 남기고 개발 모드로 실행합니다. |
 | `SYNC_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING`, `ERROR` 중 하나를 지정합니다. 기본값은 `INFO`입니다. |
 | `SYNC_ALERT_WEBHOOK_URL` | 구간을 건너뛸 때 알림을 보낼 주소입니다(2장의 10번 참고). |
 
@@ -157,7 +157,7 @@ API에는 비밀번호나 키가 없습니다. 같은 PC에서만 열리는 것�
 
 ## 7. 시험
 
-가짜 DB 시험은 오라클 없이 실행합니다. 모두 `62`개입니다.
+가짜 DB 시험은 오라클 없이 실행합니다. 모두 `64`개입니다.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_migration_utils tests.test_local_e2e tests.repro_issue_fix_test
@@ -179,10 +179,10 @@ docker compose -f dev_tools/docker-compose.yml up -d
 - 날짜 컬럼이 없는 테이블을 자동 설정에서 꺼 두고, 서비스에서도 실행하지 않게 했습니다.
 - 운영 모드(`SYNC_ENV`)의 접속 정보 확인과 대시보드 API 보호(헤더와 호스트 이름 확인)를 추가했습니다.
 - 건너뛴 구간을 다시 처리하는 도구(`reprocess_skipped.py`)를 추가했습니다.
+- `SYNC_ENV`에 알 수 없는 값(오타 등)이 들어오면 경고를 남기게 했습니다.
 
 ## 9. 남은 과제
 
-- `SYNC_ENV`에 알 수 없는 값(오타 등)이 들어오면 경고 남기기
 - `realtime_sync_service.py`의 `sync_single_table` 함수(`300`줄 넘음) 나누기
 - 적재 묶음 크기 자동 조절이 구간마다 처음 값으로 돌아가 거의 조절되지 않는 문제
 - 다른 PC에서 대시보드를 써야 하면 API 키 인증 추가

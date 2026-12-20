@@ -394,13 +394,16 @@ def _skip_failed_range(table_name, start_dt, sync_start_time, error_count, reaso
 def check_credentials_env():
     """운영 모드(SYNC_ENV=production/prod)면 접속 정보 환경 변수가 모두 있는지 확인합니다. 시작해도 되면 True를 반환합니다."""
     missing = [name for name in REQUIRED_CREDENTIAL_ENV_VARS if not os.environ.get(name, "").strip()]
-    if os.environ.get("SYNC_ENV", "").strip().lower() in ("production", "prod"):
+    sync_env = os.environ.get("SYNC_ENV", "").strip().lower()
+    if sync_env in ("production", "prod"):
         if missing:
             logging.critical(f"운영 모드인데 접속 정보 환경 변수가 없습니다: {', '.join(missing)}. config.py 기본값으로 대신하지 않고 서비스를 시작하지 않습니다.")
             return False
         return True
+    if sync_env not in ("", "development", "dev"):
+        logging.warning(f"SYNC_ENV 값 {os.environ.get('SYNC_ENV')!r}을(를) 알 수 없어 개발 모드로 실행합니다. 운영이면 production, 개발이면 development로 설정하세요.")
     if missing:
-        logging.info(f"개발 모드(SYNC_ENV 미설정): 환경 변수가 없는 접속 정보는 config.py 값을 씁니다: {', '.join(missing)}")
+        logging.info(f"개발 모드: 환경 변수가 없는 접속 정보는 config.py 값을 씁니다: {', '.join(missing)}")
     return True
 
 
