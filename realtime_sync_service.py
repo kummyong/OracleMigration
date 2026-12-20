@@ -94,6 +94,8 @@ DEFAULT_RECONCILE_LOOKBACK_HOURS = 3
 RECONCILE_MAX_WORKERS = 1
 # 저장 지점·재조정 시각이 DB 현재 시각보다 이만큼 넘게 미래면 잘못된 값(시각 대체 사고 등)으로 보고 회복합니다.
 CLOCK_TOLERANCE_MINUTES = 5
+# date_column이 없거나 자동 설정의 자리표시(CHECK_ME)인 테이블에 대시보드에 보일 안내
+DATE_COLUMN_MISSING_MESSAGE = "날짜 컬럼 미설정 - tables_config.json의 date_column을 지정한 뒤 재시작하세요"
 SKIP_SOURCE_VALIDATION = True # 소스 DB 설정 검증 생략 여부 (PK가 None인 테이블만 조회)
 # ------------------------ #
 
@@ -149,6 +151,15 @@ def _cfg_number(table_config, key, default):
     except (TypeError, ValueError):
         logging.warning(f"[{table_config.get('table_name', '?')}] '{key}' 잘못된 값({raw!r}) -> 기본값({default}) 사용")
         return default
+
+
+def _has_valid_date_column(table_config):
+    """date_column이 비어 있지 않고 자동 설정의 자리표시(CHECK_ME)가 아닌지 확인합니다."""
+    date_column = table_config.get("date_column")
+    if not isinstance(date_column, str):
+        return False
+    cleaned = date_column.strip()
+    return bool(cleaned) and cleaned.upper() != "CHECK_ME"
 
 
 def _get_reconcile_settings(table_config):
@@ -982,9 +993,14 @@ def main_service_loop():
         cycle_status["tables"] = {}
         for config in enriched_configs:
             is_enabled = config.get("enabled", True)
+            message = "대기" if is_enabled else "사용자에 의해 중지됨"
+            if not _has_valid_date_column(config):
+                logging.warning(f"[{config['table_name']}] date_column이 없거나 CHECK_ME라 동기화에서 제외합니다. tables_config.json에서 날짜 컬럼을 지정하세요.")
+                is_enabled = False
+                message = DATE_COLUMN_MISSING_MESSAGE
             cycle_status["tables"][config["table_name"]] = {
                 "status": "pending" if is_enabled else "paused",
-                "message": "대기" if is_enabled else "사용자에 의해 중지됨",
+                "message": message,
                 "enabled": is_enabled,
                 "consecutive_failures": 0,
             }
@@ -1044,6 +1060,11 @@ def main_service_loop():
                         t_name = config["table_name"]
                         if not cycle_status["tables"][t_name].get("enabled", True):
                             logging.debug(f"[{t_name}] 중지 상태이므로 이번 사이클에서 제외합니다.")
+                        elif not _has_valid_date_column(config):
+                            # [재개]를 눌러도 날짜 컬럼이 없으면 실행하지 않고 다시 중지 상태로 둡니다.
+                            cycle_status["tables"][t_name].update(
+                                {"status": "paused", "enabled": False, "message": DATE_COLUMN_MISSING_MESSAGE}
+                            )
                         elif t_name in _reconcile_in_flight:
                             logging.debug(f"[{t_name}] 재조정 대기/실행 중이므로 이번 사이클 증분을 건너뜁니다.")
                         else:

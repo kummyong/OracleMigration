@@ -1086,6 +1086,125 @@ class LocalE2ETests(unittest.TestCase):
         self.assertEqual(mu.get_last_sync_time("TB_FAIL", rss.file_update_lock), now)
         self.assertIn("ValueError", self._dead_letters()[0]["reason"])
 
+    def test_valid_date_column_check(self):
+        for value, ok in [("UPD_DT", True), (" upd_dt ", True), ("CHECK_ME", False), ("check_me", False),
+                          ("", False), ("   ", False), (None, False), (123, False)]:
+            self.assertEqual(rss._has_valid_date_column({"date_column": value}), ok, value)
+        self.assertFalse(rss._has_valid_date_column({}))
+
+    def test_main_loop_never_runs_table_without_date_column(self):
+        """date_column이 CHECK_ME이거나 빠진 테이블은 켜져 있어도 실행하지 않고, [재개]를 눌러도 다시 중지 상태로 둬야 함."""
+        now = datetime.now().replace(microsecond=0)
+        for name in ("TB_OK", "TB_NODATE", "TB_MISSING"):
+            self.source_store.create_table(name, ["ID", "D"], pks=["ID"], rows=[])
+            self.target_store.create_table(name, ["ID", "D"], pks=["ID"], rows=[])
+        with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
+            json.dump([
+                {"table_name": "TB_OK", "enabled": True, "primary_keys": ["ID"], "date_column": "D", "reconcile_interval_minutes": 0},
+                {"table_name": "TB_NODATE", "enabled": True, "primary_keys": ["ID"], "date_column": "CHECK_ME"},
+                {"table_name": "TB_MISSING", "enabled": True, "primary_keys": ["ID"]},
+            ], f)
+
+        class DummyServer:
+            def serve_forever(self): pass
+            def shutdown(self): pass
+            def server_close(self): pass
+
+        pools = iter([self.source_pool, self.target_pool])
+        synced = []
+        saved = {k: getattr(rss, k) for k in ("sync_single_table", "get_session_pool", "get_db_current_time", "start_api_server")}
+
+        def recording_sync(cfg, start, *a):
+            synced.append(cfg["table_name"])
+            return True
+
+        def wait_for(cond):
+            deadline = time.monotonic() + 2
+            while not cond() and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+        rss.sync_single_table = recording_sync
+        rss.get_db_current_time = lambda *a, **k: now
+        rss.get_session_pool = lambda *a, **k: next(pools)
+        rss.start_api_server = lambda port=8081: DummyServer()
+        rss.SYNC_INTERVAL_SECONDS = 0
+        loop = threading.Thread(target=rss.main_service_loop, daemon=True)
+        try:
+            loop.start()
+            wait_for(lambda: synced.count("TB_OK") >= 2)
+            self.assertGreaterEqual(synced.count("TB_OK"), 2)
+            for name in ("TB_NODATE", "TB_MISSING"):
+                self.assertNotIn(name, synced)
+                with rss.cycle_status_lock:
+                    info = dict(rss.cycle_status["tables"][name])
+                self.assertEqual((info["status"], info["enabled"]), ("paused", False))
+                self.assertEqual(info["message"], rss.DATE_COLUMN_MISSING_MESSAGE)
+
+            with rss.cycle_status_lock:  # 대시보드 [재개]와 같은 상태 변경
+                rss.cycle_status["tables"]["TB_NODATE"].update({"enabled": True, "status": "pending", "message": "재개됨 (대기 중)"})
+            rss.wakeup_event.set()
+            start = synced.count("TB_OK")
+            wait_for(lambda: synced.count("TB_OK") >= start + 2)
+            self.assertNotIn("TB_NODATE", synced)
+            with rss.cycle_status_lock:
+                info = dict(rss.cycle_status["tables"]["TB_NODATE"])
+            self.assertEqual((info["status"], info["enabled"], info["message"]), ("paused", False, rss.DATE_COLUMN_MISSING_MESSAGE))
+        finally:
+            rss.shutdown_event.set()
+            rss.wakeup_event.set()
+            loop.join(5)
+            for k, v in saved.items():
+                setattr(rss, k, v)
+        self.assertFalse(loop.is_alive())
+
+    def test_init_config_adds_table_without_date_column_disabled(self):
+        import init_config
+
+        class FakeCursor:
+            def __init__(self):
+                self.rows = []
+
+            def execute(self, query, params=None):
+                q = " ".join(query.split()).upper()
+                if "FROM ALL_TABLES" in q:
+                    self.rows = [("TB_HAS_DATE",), ("TB_NO_DATE",)]
+                elif "FROM ALL_TAB_COLUMNS" in q:
+                    self.rows = [("UPD_DT",)] if params["table_name"] == "TB_HAS_DATE" else []
+                elif "FROM ALL_IND_COLUMNS" in q:
+                    self.rows = [("IDX_UPD", "UPD_DT", 1)]
+                else:
+                    raise AssertionError(query)
+
+            def fetchall(self):
+                return self.rows
+
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+
+            def close(self):
+                pass
+
+        out = os.path.join(self.temp_dir.name, "generated_tables.json")
+        saved = (init_config.TABLES_CONFIG_FILE, init_config.get_db_connection, init_config.get_upsert_keys)
+        init_config.TABLES_CONFIG_FILE = out
+        init_config.get_db_connection = lambda cfg: FakeConn()
+        init_config.get_upsert_keys = lambda conn, table: ["ID"]
+        try:
+            with self.assertLogs(level="WARNING") as logs:
+                init_config.main()
+        finally:
+            init_config.TABLES_CONFIG_FILE, init_config.get_db_connection, init_config.get_upsert_keys = saved
+        with open(out, encoding="utf-8") as f:
+            cfgs = {c["table_name"]: c for c in json.load(f)}
+        self.assertTrue(cfgs["TB_HAS_DATE"]["enabled"])
+        self.assertEqual(cfgs["TB_HAS_DATE"]["date_column"], "UPD_DT")
+        self.assertEqual(cfgs["TB_HAS_DATE"]["description"], "자동 생성됨")
+        self.assertFalse(cfgs["TB_NO_DATE"]["enabled"])
+        self.assertEqual(cfgs["TB_NO_DATE"]["date_column"], "CHECK_ME")
+        self.assertIn("날짜 컬럼을 찾지 못해", cfgs["TB_NO_DATE"]["description"])
+        self.assertTrue(any("TB_NO_DATE" in line and "꺼진 상태로 추가" in line for line in logs.output))
+
     def test_reconcile_drops_only_unhealthy_connection(self):
         now = datetime.now().replace(microsecond=0)
         cfg = self._setup_late_commit_table(now, pks=["ID"])

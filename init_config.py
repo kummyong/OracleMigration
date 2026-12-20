@@ -137,14 +137,17 @@ def main():
                 pk_cols = get_upsert_keys(conn, table_name)
                 # Date Column 탐지
                 date_col = find_best_date_column(cursor, owner, table_name)
+                has_date_col = date_col != "CHECK_ME"
+                if not has_date_col:
+                    logging.warning(f"[{table_name}] 날짜 컬럼을 찾지 못해 꺼진 상태로 추가합니다. date_column을 지정한 뒤 enabled를 true로 바꾸세요.")
 
                 config = {
                     "table_name": table_name,
-                    "enabled": True,
+                    "enabled": has_date_col,
                     "auto_schema_sync": False,
                     "primary_keys": pk_cols,
                     "date_column": date_col,
-                    "description": "자동 생성됨",
+                    "description": "자동 생성됨" if has_date_col else "자동 생성됨 - 날짜 컬럼을 찾지 못해 꺼 둠 (date_column 지정 후 켜세요)",
                     "hint": None 
                 }
 
