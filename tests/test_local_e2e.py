@@ -1069,6 +1069,76 @@ class LocalE2ETests(unittest.TestCase):
         self.assertEqual(order, ["record", "checkpoint"])
         self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["status"], "persistent_failure")
 
+    def _checkpoint_save_fails(self):
+        """저장 지점 파일(last_sync.json)만 저장에 실패하게 만듭니다. 다른 파일 저장은 그대로입니다."""
+        orig = mu.atomic_write_json
+
+        def failing(path, *a, **k):
+            if path == mu.LAST_SYNC_TIME_FILE:
+                raise OSError("disk full")
+            return orig(path, *a, **k)
+
+        return mock.patch.object(mu, "atomic_write_json", failing)
+
+    def test_sync_not_marked_success_when_checkpoint_cannot_be_saved(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_plain_table(now)
+        before = mu.get_last_sync_time("TB_P", rss.file_update_lock)
+        with self._checkpoint_save_fails(), self.assertLogs(level="ERROR") as logs:
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        info = rss.cycle_status["tables"]["TB_P"]
+        self.assertEqual(info["status"], "failed")
+        self.assertIn("저장 지점 저장 실패", info["message"])
+        self.assertTrue(any("저장 지점을 파일에 저장하지 못했습니다" in line for line in logs.output))
+        self.assertEqual(info["last_sync_time"], before.strftime("%Y-%m-%d %H:%M:%S"))  # 화면도 파일과 같은 저장 지점
+        self.assertEqual(mu.get_last_sync_time("TB_P", rss.file_update_lock), before)
+        self.assertEqual(info["consecutive_failures"], 0)  # 데이터 오류가 아니므로 건너뛰기 횟수에 넣지 않음
+        self.assertEqual([r["ID"] for r in self.target_store.get_rows("TB_P")], [1])  # 데이터는 옮김
+        rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)  # 저장이 다시 되면 정상
+        self.assertEqual(rss.cycle_status["tables"]["TB_P"]["status"], "success")
+        self.assertGreater(mu.get_last_sync_time("TB_P", rss.file_update_lock), before)
+        self.assertEqual([r["ID"] for r in self.target_store.get_rows("TB_P")], [1])  # 다시 읽어도 중복 없음
+
+    def test_skip_waits_when_checkpoint_cannot_be_saved(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_skip_ready_table(now)
+        before = mu.get_last_sync_time("TB_FAIL", rss.file_update_lock)
+        with self._checkpoint_save_fails():
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        info = rss.cycle_status["tables"]["TB_FAIL"]
+        self.assertEqual(info["status"], "failed")  # "영구 실패"로 바꾸지 않음
+        self.assertIn("구간 건너뛰기 보류", info["message"])
+        self.assertIn("저장 지점 저장 실패", info["message"])
+        self.assertEqual(mu.get_last_sync_time("TB_FAIL", rss.file_update_lock), before)
+        self.assertEqual(info["consecutive_failures"], 3)  # 실패 횟수 유지 -> 다음 회차에 바로 다시 시도
+        self.assertEqual(len(self._dead_letters()), 1)
+        later = now + timedelta(seconds=10)
+        rss.sync_single_table(cfg, later, self.source_pool, self.target_pool)  # 저장이 다시 되면 그때 건너뜀
+        self.assertEqual(rss.cycle_status["tables"]["TB_FAIL"]["status"], "persistent_failure")
+        self.assertEqual(mu.get_last_sync_time("TB_FAIL", rss.file_update_lock), later)
+        self.assertEqual(len(self._dead_letters()), 2)  # 같은 구간이 한 번 더 기록될 수 있음
+
+    def test_target_connection_released_even_if_source_release_fails(self):
+        now = datetime.now().replace(microsecond=0)
+        cfg = self._setup_plain_table(now)
+        released = []
+        orig_target_release = self.target_pool.release
+
+        def bad_release(conn):
+            raise RuntimeError("source release failed")
+
+        def target_release(conn):
+            released.append("target")
+            return orig_target_release(conn)
+
+        self.source_pool.release = bad_release
+        self.target_pool.release = target_release
+        with self.assertLogs(level="WARNING") as logs:
+            rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
+        self.assertEqual(released, ["target"])  # 원본 반납이 실패해도 대상 연결은 돌려줌
+        self.assertTrue(any("원본 연결 해제 중 오류 (무시됨): source release failed" in line for line in logs.output))
+        self.assertEqual(rss.cycle_status["tables"]["TB_P"]["status"], "success")
+
     def test_exception_skip_waits_when_dead_letter_cannot_be_written(self):
         now = datetime.now().replace(microsecond=0)
         cfg = self._setup_skip_ready_table(now)

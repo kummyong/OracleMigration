@@ -653,6 +653,32 @@ class MigrationUtilsTests(unittest.TestCase):
             with mu.table_run_lock("TB_A") as got:
                 self.assertFalse(got)
 
+    # --- 저장 지점 저장 결과 ---
+    def _with_sync_file(self):
+        import tempfile, threading
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        orig = mu.LAST_SYNC_TIME_FILE
+        mu.LAST_SYNC_TIME_FILE = os.path.join(tmp.name, "last_sync.json")
+        self.addCleanup(setattr, mu, "LAST_SYNC_TIME_FILE", orig)
+        return threading.Lock()
+
+    def test_update_last_sync_time_returns_true_when_saved(self):
+        lock = self._with_sync_file()
+        when = datetime(2026, 2, 1, 1, 2, 3)
+        self.assertIs(mu.update_last_sync_time("tb", when, lock), True)
+        self.assertEqual(mu.get_last_sync_time("TB", lock), when)
+
+    def test_update_last_sync_time_returns_false_when_save_fails(self):
+        lock = self._with_sync_file()
+
+        def broken(*a, **k):
+            raise OSError("disk full")
+
+        with mock.patch.object(mu, "atomic_write_json", broken), self.assertLogs(level="ERROR"):
+            self.assertIs(mu.update_last_sync_time("TB", datetime(2026, 2, 1), lock), False)
+        self.assertFalse(os.path.exists(mu.LAST_SYNC_TIME_FILE))
+
     def test_no_pk_ignores_hint_index_column_to_match_delete_range(self):
         # PK 없는 테이블: DELETE는 날짜 조건만 쓰므로 SELECT에도 힌트 조건이 붙으면 안 됩니다(데이터 유실 방지).
         captured = self._run_migrate_capturing_source_sql(p_keys=[])

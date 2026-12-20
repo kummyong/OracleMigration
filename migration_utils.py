@@ -146,6 +146,7 @@ def get_last_sync_time(table_name, lock=None, reference_now=None):
 
 
 def update_last_sync_time(table_name, sync_time, lock):
+    """저장 지점을 파일에 저장합니다. 저장에 성공하면 True, 실패하면 False를 반환합니다."""
     with lock:
         try:
             times = {}
@@ -158,8 +159,10 @@ def update_last_sync_time(table_name, sync_time, lock):
                         times = {}
             times[table_name.upper()] = sync_time.isoformat()
             atomic_write_json(LAST_SYNC_TIME_FILE, times, encoding='utf-8', indent=4)
+            return True
         except Exception as e:
             logging.error(f"Time save failed: {e}")
+            return False
 
 
 # 서비스와 재처리 도구가 함께 쓰는 테이블별 잠금 파일 폴더

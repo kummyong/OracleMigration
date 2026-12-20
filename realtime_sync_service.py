@@ -383,7 +383,19 @@ def _skip_failed_range(table_name, start_dt, sync_start_time, error_count, reaso
             )
         return False
 
-    update_last_sync_time(table_name, sync_start_time, file_update_lock)
+    if not update_last_sync_time(table_name, sync_start_time, file_update_lock):
+        logging.critical(
+            f"[{table_name}] 건너뛸 구간은 기록했지만 저장 지점을 저장하지 못해 건너뛰지 않습니다. 저장 지점을 유지하고 다음 회차에 다시 시도합니다."
+        )
+        with cycle_status_lock:
+            cycle_status["tables"][table_name].update(
+                {
+                    "status": "failed",
+                    "message": "구간 건너뛰기 보류: 저장 지점 저장 실패 (건너뛸 구간은 기록됨, 저장 지점 유지, 재시도 중)",
+                }
+            )
+        return False
+
     with cycle_status_lock:
         current_status = cycle_status["tables"][table_name]
         current_status.update(status_fields)
@@ -734,18 +746,21 @@ def _drop_connections(source_pool, source_conn, target_pool, target_conn):
 
 def _release_connections(table_name, source_pool, source_conn, target_pool, target_conn):
     """작업이 끝난 연결을 돌려줍니다(풀이면 release, 아니면 close). 오류는 경고만 남깁니다."""
+    # 원본 반납이 실패해도 대상 연결은 돌려주도록 따로 처리합니다.
     try:
         if source_pool and source_conn:
             source_pool.release(source_conn)
         elif source_conn:
             source_conn.close()
-
+    except Exception as e:
+        logging.warning(f"[{table_name}] 원본 연결 해제 중 오류 (무시됨): {e}")
+    try:
         if target_pool and target_conn:
             target_pool.release(target_conn)
         elif target_conn:
             target_conn.close()
     except Exception as e:
-        logging.warning(f"[{table_name}] 연결 해제 중 오류 (무시됨): {e}")
+        logging.warning(f"[{table_name}] 대상 연결 해제 중 오류 (무시됨): {e}")
 
 
 def _finish_incremental(table_name, result, last_sync, start_date, sync_start_time):
@@ -760,23 +775,35 @@ def _finish_incremental(table_name, result, last_sync, start_date, sync_start_ti
             else:
                 new_last_sync_time = result["max_ts"]
 
-            current_status["last_sync_time"] = new_last_sync_time.strftime("%Y-%m-%d %H:%M:%S")
-            update_last_sync_time(table_name, new_last_sync_time, file_update_lock)
-            logging.log(logging.INFO if result["processed"] >= 1 else logging.DEBUG, f"[{table_name}] 동기화 완료: {result['processed']}건 처리, 새 저장 지점 {new_last_sync_time.isoformat()}")
+            if not update_last_sync_time(table_name, new_last_sync_time, file_update_lock):
+                # 데이터는 옮겼지만 저장 지점을 남기지 못함: 성공으로 표시하지 않고 다음 회차에 같은 범위를 다시 읽습니다(MERGE·구간 재적재라 다시 읽어도 결과가 같음).
+                logging.error(f"[{table_name}] 저장 지점을 파일에 저장하지 못했습니다. 다음 회차에 같은 범위를 다시 읽습니다. 디스크 공간과 파일 권한을 확인하세요.")
+                current_status.update(
+                    {
+                        "status": "failed",
+                        "processed": result["processed"],
+                        "errors": 0,
+                        "last_sync_time": last_sync.strftime("%Y-%m-%d %H:%M:%S"),
+                        "message": "저장 지점 저장 실패: 데이터는 옮겼지만 저장 지점을 남기지 못해 다음 회차에 같은 범위를 다시 읽습니다 (디스크 확인)",
+                    }
+                )
+            else:
+                current_status["last_sync_time"] = new_last_sync_time.strftime("%Y-%m-%d %H:%M:%S")
+                logging.log(logging.INFO if result["processed"] >= 1 else logging.DEBUG, f"[{table_name}] 동기화 완료: {result['processed']}건 처리, 새 저장 지점 {new_last_sync_time.isoformat()}")
 
-            current_status.update(
-                {
-                    "status": "success" if result["processed"] > 0 else "no_data",
-                    "processed": result["processed"],
-                    "errors": 0,
-                    "message": (
-                        f"성공 (처리: {result['processed']})"
-                        if result["processed"] > 0
-                        else "변경 데이터 없음"
-                    ),
-                }
-            )
-            _reset_failure(current_status)
+                current_status.update(
+                    {
+                        "status": "success" if result["processed"] > 0 else "no_data",
+                        "processed": result["processed"],
+                        "errors": 0,
+                        "message": (
+                            f"성공 (처리: {result['processed']})"
+                            if result["processed"] > 0
+                            else "변경 데이터 없음"
+                        ),
+                    }
+                )
+                _reset_failure(current_status)
         else:
             should_record_skip, remaining_min = _register_failure(current_status)
             failures = current_status["consecutive_failures"]
