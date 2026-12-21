@@ -1320,6 +1320,16 @@ class LocalE2ETests(unittest.TestCase):
             self.assertIn("'produciton'", criticals[0].getMessage())
             self.assertIn("production", criticals[0].getMessage())
 
+    def test_refusal_messages_fit_service_and_reprocess_tool(self):
+        # 같은 확인을 서비스와 재처리 도구가 함께 쓰므로 문구에 "서비스"를 넣지 않음
+        for env in ({"SYNC_ENV": "prod"}, {"SYNC_ENV": "produciton"}):
+            with self._env_without_credentials(**env):
+                with self.assertLogs(level="CRITICAL") as logs:
+                    self.assertFalse(rss.check_credentials_env())
+            message = logs.records[-1].getMessage()
+            self.assertTrue(message.endswith("실행을 중단합니다."), message)
+            self.assertNotIn("서비스", message)
+
     def test_known_sync_env_values_do_not_warn(self):
         for value in ("", "  ", "development", " DEV ", "dev"):
             with self._env_without_credentials(SYNC_ENV=value):

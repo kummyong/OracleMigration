@@ -410,13 +410,13 @@ def check_credentials_env():
     sync_env = os.environ.get("SYNC_ENV", "").strip().lower()
     if sync_env in ("production", "prod"):
         if missing:
-            logging.critical(f"운영 모드인데 접속 정보 환경 변수가 없습니다: {', '.join(missing)}. config.py 기본값으로 대신하지 않고 서비스를 시작하지 않습니다.")
+            logging.critical(f"운영 모드인데 접속 정보 환경 변수가 없습니다: {', '.join(missing)}. config.py 기본값으로 대신하지 않고 실행을 중단합니다.")
             return False
         return True
     if sync_env not in ("", "development", "dev"):
         logging.critical(
             f"알 수 없는 SYNC_ENV 값 {os.environ.get('SYNC_ENV')!r}입니다. "
-            "허용된 값(production, prod, development, dev 또는 미설정)만 사용할 수 있어 서비스를 시작하지 않습니다."
+            "허용된 값(production, prod, development, dev 또는 미설정)만 사용할 수 있어 실행을 중단합니다."
         )
         return False
     if missing:

@@ -158,7 +158,7 @@ API에는 비밀번호나 키가 없습니다. 같은 PC에서만 열리는 것�
 
 ## 7. 시험
 
-가짜 DB 시험은 오라클 없이 실행합니다. 모두 `83`개입니다.
+가짜 DB 시험은 오라클 없이 실행합니다. 모두 `84`개입니다.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_migration_utils tests.test_local_e2e tests.repro_issue_fix_test
