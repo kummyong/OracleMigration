@@ -405,7 +405,13 @@ def _skip_failed_range(table_name, start_dt, sync_start_time, error_count, reaso
 
 
 def check_credentials_env():
-    """운영 모드(SYNC_ENV=production/prod)면 접속 정보 환경 변수가 모두 있는지 확인합니다. 시작해도 되면 True를 반환합니다."""
+    """SYNC_ENV를 보고 시작해도 되는지 확인합니다. 시작해도 되면 True를 반환합니다.
+
+    - production/prod(운영 모드): 접속 정보 환경 변수 6개가 모두 있어야 합니다.
+    - development/dev 또는 미설정(개발 모드): 없는 접속 정보는 config.py 값을 씁니다.
+    - 그 밖의 값(오타 등): 실행을 중단합니다.
+    서비스와 재처리 도구가 함께 씁니다.
+    """
     missing = [name for name in REQUIRED_CREDENTIAL_ENV_VARS if not os.environ.get(name, "").strip()]
     sync_env = os.environ.get("SYNC_ENV", "").strip().lower()
     if sync_env in ("production", "prod"):
