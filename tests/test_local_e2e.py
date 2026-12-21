@@ -1452,6 +1452,146 @@ class LocalE2ETests(unittest.TestCase):
         self._with_api_env(SYNC_DASHBOARD_API_KEY="short-key")
         self.assertEqual(rss.get_dashboard_api_key(), "")  # 16자 미만이면 키 인증을 켜지 않음
 
+    # --- 대시보드 HTTPS ---
+    def _make_cert(self):
+        """시험용 자체 서명 인증서(127.0.0.1·localhost)를 임시 폴더에 만들고 (인증서, 개인 키) 경로를 돌려줍니다."""
+        import ipaddress
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+        from datetime import timezone
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+        now = datetime.now(timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5))
+                .not_valid_after(now + timedelta(days=1))
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+                .sign(key, hashes.SHA256()))
+        cert_path = os.path.join(self.temp_dir.name, "dashboard.crt")
+        key_path = os.path.join(self.temp_dir.name, "dashboard.key")
+        with open(cert_path, "wb") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+        with open(key_path, "wb") as f:
+            f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        return cert_path, key_path
+
+    def _with_https_env(self, **env):
+        names = ("SYNC_DASHBOARD_API_KEY", "SYNC_DASHBOARD_BIND", "SYNC_DASHBOARD_CERT_FILE", "SYNC_DASHBOARD_KEY_FILE")
+        base = {k: v for k, v in os.environ.items() if k not in names}
+        base.update(env)
+        patcher = mock.patch.dict(os.environ, base, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _serve(self):
+        server = rss.start_api_server(port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_ssl_context_settings(self):
+        cert, key = self._make_cert()
+        self._with_https_env()
+        self.assertIsNone(rss.build_dashboard_ssl_context())  # 둘 다 없으면 지금처럼 HTTP
+        for env in ({"SYNC_DASHBOARD_CERT_FILE": cert}, {"SYNC_DASHBOARD_KEY_FILE": key},
+                    {"SYNC_DASHBOARD_CERT_FILE": cert + ".none", "SYNC_DASHBOARD_KEY_FILE": key}):
+            with self.subTest(env=env):
+                self._with_https_env(**env)
+                with self.assertLogs(level="ERROR"):
+                    self.assertIs(rss.build_dashboard_ssl_context(), False)
+        self._with_https_env(SYNC_DASHBOARD_CERT_FILE=cert, SYNC_DASHBOARD_KEY_FILE=key)
+        ctx = rss.build_dashboard_ssl_context()
+        import ssl
+        self.assertIsInstance(ctx, ssl.SSLContext)
+        self.assertGreaterEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+    def test_dashboard_served_over_https_with_api_key(self):
+        import ssl
+        cert, key = self._make_cert()
+        self._with_https_env(SYNC_DASHBOARD_CERT_FILE=cert, SYNC_DASHBOARD_KEY_FILE=key, SYNC_DASHBOARD_API_KEY=self.TEST_API_KEY)
+        generate_html_dashboard({"last_updated": "t", "tables": {}}, 30, self.dashboard_path, True)
+        with self.assertLogs(level="INFO") as logs:
+            server = self._serve()
+        self.assertTrue(any("https" in line for line in logs.output))
+        port = server.server_address[1]
+        client = ssl.create_default_context(cafile=cert)
+        def get(headers=None):
+            req = urllib.request.Request(f"https://127.0.0.1:{port}/dashboard.html", headers=headers or {})
+            try:
+                with urllib.request.urlopen(req, context=client, timeout=5) as resp:
+                    return resp.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        self.assertEqual(get(), 401)
+        self.assertEqual(get(self._basic(self.TEST_API_KEY)), 200)
+        with self.assertRaises(Exception):  # 암호화 없는 http로는 받지 않음
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/dashboard.html", timeout=5).read()
+
+    def test_https_handshake_does_not_block_other_clients(self):
+        import socket, ssl
+        cert, key = self._make_cert()
+        self._with_https_env(SYNC_DASHBOARD_CERT_FILE=cert, SYNC_DASHBOARD_KEY_FILE=key)
+        generate_html_dashboard({"last_updated": "t", "tables": {}}, 30, self.dashboard_path, True)
+        port = self._serve().server_address[1]
+        idle = socket.create_connection(("127.0.0.1", port))  # 연결만 하고 아무것도 보내지 않는 접속
+        self.addCleanup(idle.close)
+        client = ssl.create_default_context(cafile=cert)
+        with urllib.request.urlopen(f"https://127.0.0.1:{port}/dashboard.html", context=client, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+
+    def test_https_bad_client_logs_one_line_without_traceback(self):
+        import contextlib, io
+        cert, key = self._make_cert()
+        self._with_https_env(SYNC_DASHBOARD_CERT_FILE=cert, SYNC_DASHBOARD_KEY_FILE=key)
+        port = self._serve().server_address[1]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertLogs(level="INFO") as logs:
+            with self.assertRaises(Exception):  # https 주소에 http로 접속(인증서를 믿지 않는 브라우저와 같은 연결 실패)
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/dashboard.html", timeout=5).read()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not any("연결 오류(무시됨)" in r.getMessage() for r in logs.records):
+                time.sleep(0.05)
+        self.assertTrue(any("연결 오류(무시됨)" in line for line in logs.output))
+        self.assertNotIn("Traceback", err.getvalue())  # 서비스 화면에 긴 오류 추적을 찍지 않음
+
+    def test_bad_https_settings_fall_back_to_local_http(self):
+        opened = []
+
+        class FakeServer:
+            def __init__(self, address, handler):
+                import socket
+                opened.append(address)
+                self.socket = socket.socket()
+                self.server_address = address
+            def close(self):
+                self.socket.close()
+
+        cert, key = self._make_cert()
+        with mock.patch.object(rss, "DaemonThreadingHTTPServer", FakeServer):
+            self._with_https_env(SYNC_DASHBOARD_BIND="0.0.0.0", SYNC_DASHBOARD_API_KEY=self.TEST_API_KEY,
+                                 SYNC_DASHBOARD_CERT_FILE=cert + ".none", SYNC_DASHBOARD_KEY_FILE=key)
+            with self.assertLogs(level="WARNING") as logs:
+                srv = rss.start_api_server(port=8081)
+            srv.close()
+            self.assertEqual(opened[-1], ("127.0.0.1", 8081))  # HTTPS를 원했는데 설정이 틀리면 키가 그대로 나가지 않게 이 PC에서만
+            self.assertTrue(any("HTTPS 설정 오류" in line for line in logs.output))
+
+            self._with_https_env(SYNC_DASHBOARD_BIND="0.0.0.0", SYNC_DASHBOARD_API_KEY=self.TEST_API_KEY)
+            with self.assertLogs(level="WARNING") as logs:
+                rss.start_api_server(port=8081).close()
+            self.assertEqual(opened[-1], ("0.0.0.0", 8081))
+            self.assertTrue(any("HTTPS" in line and "그대로" in line for line in logs.output))  # 암호화 없음 경고
+
+            self._with_https_env(SYNC_DASHBOARD_BIND="0.0.0.0", SYNC_DASHBOARD_API_KEY=self.TEST_API_KEY,
+                                 SYNC_DASHBOARD_CERT_FILE=cert, SYNC_DASHBOARD_KEY_FILE=key)
+            with self.assertLogs(level="INFO") as logs:
+                rss.start_api_server(port=8081).close()
+            self.assertEqual(opened[-1], ("0.0.0.0", 8081))
+            self.assertFalse(any("그대로" in line for line in logs.output))  # HTTPS면 암호화 없음 경고를 내지 않음
+
     def test_dashboard_buttons_send_api_header(self):
         generate_html_dashboard({"last_updated": "t", "tables": {}}, 30, self.dashboard_path, True)
         with open(self.dashboard_path, encoding="utf-8") as f:

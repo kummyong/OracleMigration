@@ -8,6 +8,8 @@ import logging
 import math
 import os
 import signal
+import ssl
+import sys
 import threading
 import time
 import urllib.request
@@ -482,8 +484,28 @@ def resolve_api_bind_host():
             "대시보드는 이 PC(127.0.0.1)에서만 엽니다."
         )
         return "127.0.0.1"
-    logging.warning(f"대시보드를 {host}에 엽니다. 다른 PC에서는 API 키로 로그인해야 합니다. 암호화(HTTPS)가 없으니 믿을 수 있는 내부망에서만 쓰세요.")
+    logging.warning(f"대시보드를 {host}에 엽니다. 다른 PC에서는 API 키로 로그인해야 합니다.")
     return host
+
+
+def build_dashboard_ssl_context():
+    """SYNC_DASHBOARD_CERT_FILE·SYNC_DASHBOARD_KEY_FILE로 HTTPS 설정을 만듭니다.
+    둘 다 없으면 None(HTTP), 하나만 있거나 파일을 읽지 못하면 오류를 남기고 False를 돌려줍니다."""
+    cert_file = os.environ.get("SYNC_DASHBOARD_CERT_FILE", "").strip()
+    key_file = os.environ.get("SYNC_DASHBOARD_KEY_FILE", "").strip()
+    if not cert_file and not key_file:
+        return None
+    if not cert_file or not key_file:
+        logging.error("HTTPS를 쓰려면 SYNC_DASHBOARD_CERT_FILE과 SYNC_DASHBOARD_KEY_FILE을 함께 설정해야 합니다.")
+        return False
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(certfile=cert_file, keyfile=key_file)
+        return context
+    except Exception as e:
+        logging.error(f"HTTPS 인증서 파일을 읽지 못했습니다: {e}")
+        return False
 
 
 class DashboardAPIHandler(BaseHTTPRequestHandler):
@@ -683,11 +705,30 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
 class DaemonThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
+    def handle_error(self, request, client_address):
+        """암호화 연결 맺기 실패(인증서를 믿지 않는 브라우저, https 주소에 http로 접속 등)와 끊긴 연결은 오류 추적 없이 한 줄만 남깁니다."""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ssl.SSLError, ConnectionError, TimeoutError)):
+            logging.info(f"[API] {client_address[0]} 연결 오류(무시됨): {exc}")
+            return
+        super().handle_error(request, client_address)
+
 
 def start_api_server(port=8081):
     host = resolve_api_bind_host()
+    ssl_context = build_dashboard_ssl_context()
+    if ssl_context is False:
+        # HTTPS를 원했는데 설정이 틀렸으면, API 키가 암호화 없이 나가지 않게 이 PC에서만 HTTP로 엽니다.
+        logging.error("HTTPS 설정 오류로 대시보드를 이 PC(127.0.0.1)에서만 HTTP로 엽니다.")
+        host, ssl_context = "127.0.0.1", None
+    elif ssl_context is None and host.lower() not in LOCAL_BIND_HOSTS:
+        logging.warning("암호화(HTTPS)가 없어 API 키가 네트워크에 그대로 지나갑니다. 믿을 수 있는 내부망에서만 쓰거나 HTTPS를 설정하세요.")
     server = DaemonThreadingHTTPServer((host, port), DashboardAPIHandler)
-    logging.info(f"API 서버가 포트 {port}에서 {host}로 시작되었습니다." + (" (API 키 인증 사용)" if get_dashboard_api_key() else ""))
+    if ssl_context:
+        # 암호화 연결 맺기(핸드셰이크)는 요청을 처리하는 스레드에서 하도록 미룹니다(느린 접속 하나가 다른 접속을 막지 않게).
+        server.socket = ssl_context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    scheme = "https" if ssl_context else "http"
+    logging.info(f"API 서버가 포트 {port}에서 {host}로 시작되었습니다({scheme})." + (" (API 키 인증 사용)" if get_dashboard_api_key() else ""))
     return server
 
 

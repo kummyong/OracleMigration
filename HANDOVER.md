@@ -73,6 +73,7 @@ git에 포함되는 테이블 목록 설정 파일입니다. 주요 키는 다�
 | `SYNC_ALERT_WEBHOOK_URL` | 구간을 건너뛸 때 알림을 보낼 주소입니다(2장의 10번 참고). |
 | `SYNC_DASHBOARD_API_KEY` | 다른 PC에서 대시보드를 쓸 때의 API 키입니다. `16`자 이상이어야 하며, 설정하면 모든 요청에 로그인(사용자 이름은 아무거나, 비밀번호 칸에 이 키)을 요구합니다. 키 값은 기록하지 않습니다(5장 참고). |
 | `SYNC_DASHBOARD_BIND` | 대시보드 서버를 열 주소입니다. 기본값은 `127.0.0.1`입니다. 다른 PC에서 쓰려면 `0.0.0.0`처럼 지정합니다. API 키가 없거나 `16`자보다 짧으면 오류를 기록하고 `127.0.0.1`로 엽니다. |
+| `SYNC_DASHBOARD_CERT_FILE`, `SYNC_DASHBOARD_KEY_FILE` | 대시보드 HTTPS용 인증서 파일과 개인 키 파일의 경로입니다. 둘 다 있으면 HTTPS(TLS 1.2 이상)로 엽니다. 하나만 있거나 파일을 읽지 못하면 오류를 기록하고 이 PC에서만 HTTP로 엽니다(5장 참고). |
 
 ### 로그
 
@@ -136,7 +137,16 @@ python reprocess_skipped.py --run 1
 
 API는 POST 요청만 받습니다. `X-Sync-Dashboard: 1` 헤더가 없으면 거절합니다. 다른 웹사이트가 브라우저를 통해 몰래 보내는 요청을 막기 위한 것입니다. 요청 주소의 호스트 이름이 `127.0.0.1` 또는 `localhost`가 아니어도 거절합니다. DNS 리바인딩 공격을 막기 위한 것입니다. 대시보드 버튼은 이 헤더를 자동으로 붙입니다.
 
-다른 PC에서 쓰려면 `SYNC_DASHBOARD_API_KEY`(`16`자 이상)와 `SYNC_DASHBOARD_BIND`(예: `0.0.0.0`)를 넣고 서비스를 실행합니다. Windows 방화벽에서 `8081` 포트를 열어야 할 수 있습니다. 다른 PC의 브라우저에서 `http://서버IP:8081`을 열면 로그인 창이 뜹니다. 사용자 이름은 아무거나, 비밀번호 칸에 API 키를 넣습니다. 키를 설정하면 이 PC에서도 로그인해야 하고, 호스트 이름 확인 대신 키로 막습니다. `X-Sync-Dashboard` 헤더 확인은 그대로입니다. 암호화(HTTPS)가 없어 키가 네트워크에 그대로 지나가므로 믿을 수 있는 내부망에서만 씁니다.
+다른 PC에서 쓰려면 `SYNC_DASHBOARD_API_KEY`(`16`자 이상)와 `SYNC_DASHBOARD_BIND`(예: `0.0.0.0`)를 넣고 서비스를 실행합니다. Windows 방화벽에서 `8081` 포트를 열어야 할 수 있습니다. 다른 PC의 브라우저에서 `http://서버IP:8081`을 열면 로그인 창이 뜹니다. 사용자 이름은 아무거나, 비밀번호 칸에 API 키를 넣습니다. 키를 설정하면 이 PC에서도 로그인해야 하고, 호스트 이름 확인 대신 키로 막습니다. `X-Sync-Dashboard` 헤더 확인은 그대로입니다. HTTPS를 설정하지 않으면 키가 네트워크에 그대로 지나가므로, 다른 PC에서 쓸 때는 아래처럼 HTTPS를 함께 설정합니다.
+
+HTTPS를 쓰려면 인증서와 개인 키 파일을 만들고 `SYNC_DASHBOARD_CERT_FILE`, `SYNC_DASHBOARD_KEY_FILE`에 경로를 넣습니다. 그러면 주소가 `https://서버IP:8081`이 됩니다. 아래는 프로젝트 폴더에서 자체 서명 인증서를 만드는 예입니다. `192.168.0.10` 자리에 서버 IP를 넣습니다. PowerShell에서 `openssl`을 찾지 못하면 Git for Windows에 든 `C:\Program Files\Git\usr\bin\openssl.exe`를 씁니다. `certs` 폴더는 git에 올리지 않습니다(`.gitignore`).
+
+```powershell
+New-Item -ItemType Directory -Force certs
+openssl req -x509 -newkey rsa:2048 -nodes -keyout certs/dashboard.key -out certs/dashboard.crt -days 365 -subj "/CN=sync-dashboard" -addext "subjectAltName=IP:192.168.0.10"
+```
+
+자체 서명 인증서라 브라우저가 처음 접속할 때 경고를 띄웁니다. 서버 IP가 맞는지 확인한 뒤 진행합니다. 회사에서 발급한 인증서가 있으면 그 파일 경로를 넣으면 경고가 뜨지 않습니다. 인증서가 `365`일 뒤 끝나면 같은 명령으로 다시 만듭니다.
 
 주소는 다음과 같습니다.
 
@@ -162,7 +172,7 @@ API에는 비밀번호나 키가 없습니다. 같은 PC에서만 열리는 것�
 
 ## 7. 시험
 
-가짜 DB 시험은 오라클 없이 실행합니다. 모두 `88`개입니다.
+가짜 DB 시험은 오라클 없이 실행합니다. 모두 `93`개입니다.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_migration_utils tests.test_local_e2e tests.repro_issue_fix_test
@@ -190,7 +200,8 @@ docker compose -f dev_tools/docker-compose.yml up -d
 - 재처리 도구와 서비스(회차·재조정)가 테이블별 잠금 파일로 같은 테이블을 동시에 처리하지 않게 했습니다. 잠금을 못 잡으면 서비스는 그 테이블만 이번 회차를 건너뛰고, 도구는 `--force`를 붙여도 거절합니다.
 - 저장 지점 저장에 실패하면 성공이나 영구 실패로 표시하지 않고 다음 회차에 다시 시도하게 했습니다. 원본 연결을 돌려주다 오류가 나도 대상 연결은 돌려주게 했습니다.
 - 다른 PC에서 대시보드를 쓸 수 있게 API 키 인증(`SYNC_DASHBOARD_API_KEY`, `SYNC_DASHBOARD_BIND`)을 추가했습니다. 키가 없으면 전과 같이 이 PC에서만 열립니다.
+- 대시보드에 HTTPS(암호화)를 추가했습니다(`SYNC_DASHBOARD_CERT_FILE`, `SYNC_DASHBOARD_KEY_FILE`). 설정이 틀리면 이 PC에서만 HTTP로 엽니다. 연결 맺기에 실패한 접속은 로그에 한 줄만 남깁니다.
 
 ## 9. 남은 과제
 
-- 대시보드를 내부망 밖에서 써야 하면 HTTPS(암호화) 적용
+- 없음

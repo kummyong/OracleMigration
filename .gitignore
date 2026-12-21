@@ -29,3 +29,6 @@ service_config.json
 # Configuration file - IMPORTANT: Contains credentials
 # Share 'config.py.example' instead.
 config.py
+
+# Dashboard HTTPS certificate and private key
+certs/
