@@ -1379,6 +1379,79 @@ class LocalE2ETests(unittest.TestCase):
         self.assertEqual(self._call(port, "/dashboard.html", headers={"Host": f"LOCALHOST:{port}"}), 200)
         self.assertEqual(self._call(port, "/dashboard.html"), 200)
 
+    # --- 다른 PC용 API 키 인증 ---
+    TEST_API_KEY = "test-dashboard-key-1234"
+
+    def _with_api_env(self, **env):
+        base = {k: v for k, v in os.environ.items() if k not in ("SYNC_DASHBOARD_API_KEY", "SYNC_DASHBOARD_BIND")}
+        base.update(env)
+        patcher = mock.patch.dict(os.environ, base, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _basic(key, user="admin"):
+        import base64
+        return {"Authorization": "Basic " + base64.b64encode(f"{user}:{key}".encode("utf-8")).decode("ascii")}
+
+    def test_api_key_required_for_every_request_when_set(self):
+        self._with_api_env(SYNC_DASHBOARD_API_KEY=self.TEST_API_KEY)
+        port = self._start_api()
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/dashboard.html")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req)
+        self.assertEqual(cm.exception.code, 401)
+        self.assertIn("Basic", cm.exception.headers.get("WWW-Authenticate", ""))  # 브라우저가 로그인 창을 띄움
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(self._call(port, "/dashboard.html", headers=self._basic("wrong-key-wrong-key")), 401)
+            self.assertEqual(self._call(port, "/api/global?action=stop_all", "POST",
+                                        {"X-Sync-Dashboard": "1", **self._basic("wrong-key-wrong-key")}), 401)
+        self.assertTrue(any("API 키 인증에 실패" in line for line in logs.output))
+        self.assertFalse(any("wrong-key" in line for line in logs.output))  # 넣은 키는 로그에 남기지 않음
+        self.assertTrue(rss.SERVICE_RUNNING)
+        self.assertEqual(self._call(port, "/dashboard.html", headers=self._basic(self.TEST_API_KEY)), 200)
+        self.assertEqual(self._call(port, "/dashboard.html", headers=self._basic(self.TEST_API_KEY, user="")), 200)  # 사용자 이름은 보지 않음
+
+    def test_api_key_allows_other_host_but_keeps_header_check(self):
+        self._with_api_env(SYNC_DASHBOARD_API_KEY=self.TEST_API_KEY)
+        port = self._start_api()
+        auth = self._basic(self.TEST_API_KEY)
+        # 다른 PC에서는 Host가 서버 IP·이름이므로, 키가 있으면 Host 이름 확인 대신 키로 막음
+        self.assertEqual(self._call(port, "/dashboard.html", headers={"Host": f"192.168.0.10:{port}", **auth}), 200)
+        with self.assertLogs(level="WARNING"):  # 다른 사이트가 몰래 보내는 요청 차단(헤더 확인)은 그대로
+            self.assertEqual(self._call(port, "/api/global?action=stop_all", "POST", {"Host": "192.168.0.10", **auth}), 403)
+        self.assertTrue(rss.SERVICE_RUNNING)
+        self.assertEqual(self._call(port, "/api/global?action=stop_all", "POST",
+                                    {"Host": "192.168.0.10", "X-Sync-Dashboard": "1", **auth}), 200)
+        self.assertFalse(rss.SERVICE_RUNNING)
+
+    def test_without_api_key_nothing_changes(self):
+        self._with_api_env()
+        port = self._start_api()
+        self.assertEqual(self._call(port, "/dashboard.html"), 200)  # 이 PC에서는 키 없이 그대로
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self._call(port, "/dashboard.html", headers={"Host": "192.168.0.10", **self._basic("anything-anything")}), 403)
+
+    def test_api_bind_host_needs_long_enough_key(self):
+        cases = [
+            ({}, "127.0.0.1", None),
+            ({"SYNC_DASHBOARD_BIND": "localhost"}, "localhost", None),
+            ({"SYNC_DASHBOARD_BIND": "0.0.0.0"}, "127.0.0.1", "ERROR"),
+            ({"SYNC_DASHBOARD_BIND": "0.0.0.0", "SYNC_DASHBOARD_API_KEY": "short-key"}, "127.0.0.1", "ERROR"),
+            ({"SYNC_DASHBOARD_BIND": " 0.0.0.0 ", "SYNC_DASHBOARD_API_KEY": self.TEST_API_KEY}, "0.0.0.0", "WARNING"),
+        ]
+        for env, host, level in cases:
+            with self.subTest(env=env):
+                self._with_api_env(**env)
+                if level is None:
+                    self.assertEqual(rss.resolve_api_bind_host(), host)
+                else:
+                    with self.assertLogs(level=level) as logs:
+                        self.assertEqual(rss.resolve_api_bind_host(), host)
+                    self.assertFalse(any(self.TEST_API_KEY in line or "short-key" in line for line in logs.output))
+        self._with_api_env(SYNC_DASHBOARD_API_KEY="short-key")
+        self.assertEqual(rss.get_dashboard_api_key(), "")  # 16자 미만이면 키 인증을 켜지 않음
+
     def test_dashboard_buttons_send_api_header(self):
         generate_html_dashboard({"last_updated": "t", "tables": {}}, 30, self.dashboard_path, True)
         with open(self.dashboard_path, encoding="utf-8") as f:

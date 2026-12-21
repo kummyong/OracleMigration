@@ -1,6 +1,8 @@
 # realtime_sync_service.py
+import base64
 import concurrent.futures
 import copy
+import hmac
 import json
 import logging
 import math
@@ -110,6 +112,9 @@ REQUIRED_CREDENTIAL_ENV_VARS = (
 API_CLIENT_HEADER = "X-Sync-Dashboard"
 # 대시보드 API가 받는 Host 이름(포트 제외). 다른 이름으로 들어온 요청(DNS 리바인딩)은 거부합니다.
 ALLOWED_API_HOSTS = {"127.0.0.1", "localhost"}
+# 다른 PC에서 대시보드를 쓰려면 SYNC_DASHBOARD_API_KEY(이 길이 이상)와 SYNC_DASHBOARD_BIND(예: 0.0.0.0)를 설정합니다.
+MIN_API_KEY_LENGTH = 16
+LOCAL_BIND_HOSTS = {"127.0.0.1", "localhost"}
 SKIP_SOURCE_VALIDATION = True # 소스 DB 설정 검증 생략 여부 (PK가 None인 테이블만 조회)
 # ------------------------ #
 
@@ -458,6 +463,29 @@ def setup_logging():
     root_logger.addHandler(file_handler)
 
 
+def get_dashboard_api_key():
+    """SYNC_DASHBOARD_API_KEY 값을 돌려줍니다. 없거나 MIN_API_KEY_LENGTH자보다 짧으면 빈 문자열(키 인증 끔)을 돌려줍니다."""
+    key = os.environ.get("SYNC_DASHBOARD_API_KEY", "").strip()
+    return key if len(key) >= MIN_API_KEY_LENGTH else ""
+
+
+def resolve_api_bind_host():
+    """대시보드 서버를 열 주소를 정합니다. 이 PC 밖으로 열려면 API 키가 있어야 하며, 없으면 127.0.0.1로 엽니다."""
+    if os.environ.get("SYNC_DASHBOARD_API_KEY", "").strip() and not get_dashboard_api_key():
+        logging.error(f"SYNC_DASHBOARD_API_KEY가 {MIN_API_KEY_LENGTH}자보다 짧아 API 키 인증을 쓰지 않습니다.")
+    host = os.environ.get("SYNC_DASHBOARD_BIND", "").strip() or "127.0.0.1"
+    if host.lower() in LOCAL_BIND_HOSTS:
+        return host
+    if not get_dashboard_api_key():
+        logging.error(
+            f"SYNC_DASHBOARD_BIND={host!r}로 다른 PC에 열려면 {MIN_API_KEY_LENGTH}자 이상의 SYNC_DASHBOARD_API_KEY가 필요합니다. "
+            "대시보드는 이 PC(127.0.0.1)에서만 엽니다."
+        )
+        return "127.0.0.1"
+    logging.warning(f"대시보드를 {host}에 엽니다. 다른 PC에서는 API 키로 로그인해야 합니다. 암호화(HTTPS)가 없으니 믿을 수 있는 내부망에서만 쓰세요.")
+    return host
+
+
 class DashboardAPIHandler(BaseHTTPRequestHandler):
     def _send_json(self, status_code, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -565,8 +593,37 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"success": False, "message": "Not found"})
 
+    def _reject_if_unauthorized(self):
+        """API 키가 설정돼 있으면 모든 요청에 기본 인증(비밀번호 칸에 API 키)을 요구합니다. 통과하지 못하면 401로 응답하고 True를 반환합니다."""
+        key = get_dashboard_api_key()
+        if not key:
+            return False
+        auth = self.headers.get("Authorization") or ""
+        supplied = ""
+        if auth[:6].lower() == "basic ":
+            try:
+                decoded = base64.b64decode(auth[6:].strip(), validate=True).decode("utf-8")
+                supplied = decoded.split(":", 1)[1] if ":" in decoded else ""
+            except Exception:
+                supplied = ""
+        if supplied and hmac.compare_digest(supplied.encode("utf-8"), key.encode("utf-8")):
+            return False
+        if auth:
+            logging.warning(f"[API] API 키 인증에 실패한 요청을 거부했습니다: {self.client_address[0]} {self.command} {self.path!r}")
+        body = json.dumps({"success": False, "message": "API key required"}, ensure_ascii=False).encode("utf-8")
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Sync Dashboard", charset="UTF-8"')
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return True
+
     def _reject_if_bad_host(self):
-        """Host 이름이 127.0.0.1·localhost가 아니면 403으로 응답하고 True를 반환합니다(DNS 리바인딩 차단)."""
+        """Host 이름이 127.0.0.1·localhost가 아니면 403으로 응답하고 True를 반환합니다(DNS 리바인딩 차단).
+        API 키를 쓰면 다른 PC의 주소로 들어오므로 이 확인 대신 키로 막습니다."""
+        if get_dashboard_api_key():
+            return False
         host = self.headers.get("Host") or ""
         hostname = host.split(":")[0].strip().lower()
         if hostname in ALLOWED_API_HOSTS:
@@ -576,7 +633,7 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
         return True
 
     def do_POST(self):
-        if self._reject_if_bad_host():
+        if self._reject_if_bad_host() or self._reject_if_unauthorized():
             return
         parsed_path = urlparse(self.path)
         if parsed_path.path.startswith("/api/"):
@@ -590,7 +647,7 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_GET(self):
-        if self._reject_if_bad_host():
+        if self._reject_if_bad_host() or self._reject_if_unauthorized():
             return
         parsed_path = urlparse(self.path)
         if parsed_path.path.startswith("/api/"):
@@ -628,8 +685,9 @@ class DaemonThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def start_api_server(port=8081):
-    server = DaemonThreadingHTTPServer(("127.0.0.1", port), DashboardAPIHandler)
-    logging.info(f"API 서버가 포트 {port}에서 127.0.0.1로 시작되었습니다.")
+    host = resolve_api_bind_host()
+    server = DaemonThreadingHTTPServer((host, port), DashboardAPIHandler)
+    logging.info(f"API 서버가 포트 {port}에서 {host}로 시작되었습니다." + (" (API 키 인증 사용)" if get_dashboard_api_key() else ""))
     return server
 
 
