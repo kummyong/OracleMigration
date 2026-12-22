@@ -177,7 +177,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8081/api/global?action=sto
 
 ## 7. 시험
 
-가짜 DB 시험은 오라클 없이 실행합니다. 모두 `101`개입니다.
+가짜 DB 시험은 오라클 없이 실행합니다. 모두 `102`개입니다.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_migration_utils tests.test_local_e2e tests.repro_issue_fix_test
