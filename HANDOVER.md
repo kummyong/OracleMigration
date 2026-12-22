@@ -161,7 +161,7 @@ PowerShell 호출 예시는 다음과 같습니다.
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8081/api/global?action=stop_all" -Headers @{ "X-Sync-Dashboard" = "1" }
 ```
 
-API에는 비밀번호나 키가 없습니다. 같은 PC에서만 열리는 것에 기대고 있습니다.
+`SYNC_DASHBOARD_API_KEY`를 설정하지 않으면 API에 비밀번호나 키가 없으며, 같은 PC에서만 열리는 것에 기댑니다. 키를 설정하면 API 요청에도 기본 인증(비밀번호 칸에 API 키)이 필요합니다.
 
 ## 6. 설계상 한계
 
@@ -173,7 +173,7 @@ API에는 비밀번호나 키가 없습니다. 같은 PC에서만 열리는 것�
 
 ## 7. 시험
 
-가짜 DB 시험은 오라클 없이 실행합니다. 모두 `96`개입니다.
+가짜 DB 시험은 오라클 없이 실행합니다. 모두 `97`개입니다.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_migration_utils tests.test_local_e2e tests.repro_issue_fix_test
