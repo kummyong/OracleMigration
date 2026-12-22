@@ -1713,6 +1713,26 @@ class LocalE2ETests(unittest.TestCase):
             html_text = f.read()
         self.assertEqual(html_text.count("method: 'POST', headers: { 'X-Sync-Dashboard': '1' }"), 3)
 
+    def test_dashboard_includes_filter_controls_and_row_attributes(self):
+        status_data = {
+            "last_updated": "t",
+            "tables": {
+                "TB_OK": {"status": "success", "enabled": True},
+                "TB_STOP": {"status": "success", "enabled": False},
+                "TB_FAIL": {"status": "failed", "enabled": True},
+                'TB_"XSS"': {"status": "unknown_state", "enabled": True},
+            },
+        }
+        generate_html_dashboard(status_data, 30, self.dashboard_path, True)
+        with open(self.dashboard_path, encoding="utf-8") as f:
+            html_text = f.read()
+        for token in ('id="filter_search"', 'id="filter_status"', 'id="filter_count"', "resetFilters()", "localStorage"):
+            self.assertIn(token, html_text)
+        self.assertIn('data-table="TB_OK" data-status="success"', html_text)
+        self.assertIn('data-table="TB_STOP" data-status="paused"', html_text)
+        self.assertIn('data-table="TB_FAIL" data-status="failed"', html_text)
+        self.assertIn('data-table="TB_&quot;XSS&quot;" data-status="pending"', html_text)
+
     def _reprocess_setup(self, now, pks=("ID",), enabled=False, service_running=True, target_rows=()):
         """건너뛴 구간 1개(2시간 전~1시간 전)와 그 앞뒤 행을 가진 테이블을 만들고 다시 처리 도구를 돌려줍니다."""
         import reprocess_skipped
@@ -2053,8 +2073,9 @@ class LocalE2ETests(unittest.TestCase):
         generate_html_dashboard({"tables": tables}, 30, self.dashboard_path, is_running)
         with open(self.dashboard_path, encoding="utf-8") as f:
             page = f.read()
+        import re
         body = page.split("<tbody>")[1].split("</tbody>")[0]
-        return page, dict(zip(sorted(tables), body.split("<tr>")[1:]))
+        return page, dict(zip(sorted(tables), re.split(r"<tr\b[^>]*>", body)[1:]))
 
     def test_dashboard_status_and_buttons_match_what_will_run(self):
         """전체 중지 상태에서 '대기'·[중지]로 보여 주기가 지나면 실행될 것처럼 읽히지 않아야 함."""

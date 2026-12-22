@@ -36,7 +36,12 @@ HTML_TEMPLATE = """
         .btn-start-all {{ background-color: #007bff; }}
         .btn-stop-all {{ background-color: #6c757d; }}
         .btn-apply {{ background-color: #17a2b8; padding: 5px 10px; }}
+        .btn-reset {{ background-color: #6c757d; padding: 5px 10px; }}
         .btn:hover {{ opacity: 0.8; }}
+        .filter-bar {{ background-color: #f8f9fa; padding: 10px 15px; border-radius: 6px; border: 1px solid #ddd; margin-top: 15px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }}
+        .filter-bar input[type="text"], .filter-bar select {{ padding: 6px 10px; border: 1px solid #ccc; border-radius: 4px; font-size: 0.9em; }}
+        .filter-bar input[type="text"] {{ width: 220px; }}
+        .filter-count {{ margin-left: auto; font-size: 0.9em; color: #555; }}
         .footer {{ margin-top: 30px; font-size: 0.9em; color: #777; }}
         .footer ul {{ padding-left: 20px; }}
         .footer li {{ margin-bottom: 5px; }}
@@ -137,12 +142,85 @@ HTML_TEMPLATE = """
                     alert('서버와 통신 중 오류가 발생했습니다.');
                 }}
             }}
+            const FILTER_SEARCH_KEY = 'sync_dashboard_filter_search';
+            const FILTER_STATUS_KEY = 'sync_dashboard_filter_status';
+
+            function matchesStatus(rowStatus, filterStatus) {{
+                if (filterStatus === 'all') return true;
+                if (filterStatus === 'error') return rowStatus === 'failed' || rowStatus === 'persistent_failure';
+                if (filterStatus === 'running') return rowStatus === 'in_progress' || rowStatus === 'reconciling';
+                return rowStatus === filterStatus;
+            }}
+
+            function applyFilters() {{
+                const searchEl = document.getElementById('filter_search');
+                const statusEl = document.getElementById('filter_status');
+                const countEl = document.getElementById('filter_count');
+                if (!searchEl || !statusEl || !countEl) return;
+                const query = searchEl.value.trim().toLowerCase();
+                const status = statusEl.value;
+                try {{
+                    localStorage.setItem(FILTER_SEARCH_KEY, searchEl.value);
+                    localStorage.setItem(FILTER_STATUS_KEY, status);
+                }} catch (e) {{}}
+                const rows = document.querySelectorAll('#sync_table tbody tr');
+                let visible = 0;
+                rows.forEach((row) => {{
+                    const tableName = (row.dataset.table || '').toLowerCase();
+                    const rowStatus = row.dataset.status || '';
+                    const show = (!query || tableName.includes(query)) && matchesStatus(rowStatus, status);
+                    row.style.display = show ? '' : 'none';
+                    if (show) visible++;
+                }});
+                countEl.textContent = `표시 중: ${{visible}} / ${{rows.length}}개`;
+            }}
+
+            function resetFilters() {{
+                const searchEl = document.getElementById('filter_search');
+                const statusEl = document.getElementById('filter_status');
+                if (searchEl) searchEl.value = '';
+                if (statusEl) statusEl.value = 'all';
+                applyFilters();
+            }}
+
+            document.addEventListener('DOMContentLoaded', () => {{
+                const searchEl = document.getElementById('filter_search');
+                const statusEl = document.getElementById('filter_status');
+                if (!searchEl || !statusEl) return;
+                try {{
+                    const savedSearch = localStorage.getItem(FILTER_SEARCH_KEY);
+                    const savedStatus = localStorage.getItem(FILTER_STATUS_KEY);
+                    if (savedSearch !== null) searchEl.value = savedSearch;
+                    if (savedStatus && Array.from(statusEl.options).some((opt) => opt.value === savedStatus)) {{
+                        statusEl.value = savedStatus;
+                    }}
+                }} catch (e) {{}}
+                searchEl.addEventListener('input', applyFilters);
+                statusEl.addEventListener('change', applyFilters);
+                applyFilters();
+            }});
         </script>
 
         {summary_section}
 
         <h2>테이블별 동기화 상태</h2>
-        <table>
+        <div class="filter-bar">
+            <input type="text" id="filter_search" placeholder="테이블명 검색...">
+            <select id="filter_status">
+                <option value="all">전체 상태</option>
+                <option value="error">실패 (일시적·영구)</option>
+                <option value="persistent_failure">영구 실패</option>
+                <option value="failed">일시적 실패</option>
+                <option value="running">진행중·재조정 중</option>
+                <option value="success">성공</option>
+                <option value="no_data">변경 없음</option>
+                <option value="paused">중지됨</option>
+                <option value="pending">대기</option>
+            </select>
+            <button type="button" class="btn btn-reset" onclick="resetFilters()">초기화</button>
+            <span id="filter_count" class="filter-count"></span>
+        </div>
+        <table id="sync_table">
             <thead>
                 <tr>
                     <th>테이블명</th>
@@ -295,7 +373,7 @@ def generate_html_dashboard(status_data, interval, output_path, is_running=False
             )
 
         row = f"""
-        <tr>
+        <tr data-table="{safe_table_name}" data-status="{safe_status_key}">
             <td>{safe_table_name}</td>
             <td class="{status_class}">{status_text}</td>
             <td style="font-family: monospace;">{last_sync}{rec_html}</td>
