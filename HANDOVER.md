@@ -6,7 +6,7 @@
 
 Oracle DB에서 다른 Oracle DB로 바뀐 데이터를 주기적으로 옮기는 실시간 증분 동기화 서비스입니다.
 
-파이썬과 `oracledb`(얇은 모드, Thin mode)를 씁니다. Oracle Instant Client 설치가 필요 없습니다. 의존성은 `requirements.txt`의 `oracledb>=2.0.0` 하나입니다.
+파이썬과 `oracledb`를 씁니다. 기본은 Oracle Instant Client가 필요 없는 얇은 모드(Thin mode)입니다. 12.1보다 오래된 DB처럼 얇은 모드로 접속할 수 없으면 `ORACLE_CLIENT_LIB_DIR`에 Instant Client 폴더를 지정해 Thick 모드로 씁니다(README 참고). 의존성은 `requirements.txt`의 `oracledb>=2.0.0` 하나입니다.
 
 주요 파일과 폴더는 다음과 같습니다.
 
@@ -69,6 +69,7 @@ git에 포함되는 테이블 목록 설정 파일입니다. 주요 키는 다�
 | --- | --- |
 | `SOURCE_DB_USER`, `SOURCE_DB_PASSWORD`, `SOURCE_DB_DSN`, `TARGET_DB_USER`, `TARGET_DB_PASSWORD`, `TARGET_DB_DSN` | 원본·대상 DB 접속 정보입니다. 없으면 `config.py`에 적힌 값을 씁니다. |
 | `SYNC_ENV` | `production` 또는 `prod`이면 운영 모드입니다. 위 `6`개 중 하나라도 없으면 없는 이름만 기록하고 시작하지 않습니다(종료 코드 `1`). 값은 기록하지 않습니다. 없거나 `development`·`dev`이면 개발 모드입니다. 그 밖의 알 수 없는 값(오타 등)이면 오류를 기록하고 시작하지 않습니다(종료 코드 `1`). |
+| `ORACLE_CLIENT_LIB_DIR` | Thick 모드에 쓸 Oracle Instant Client 폴더입니다. 비워 두면 Thin 모드입니다. 설정했는데 불러오지 못하면 Thin 모드로 넘어가지 않고 오류를 냅니다. |
 | `SYNC_LOG_LEVEL` | `DEBUG`, `INFO`, `WARNING`, `ERROR` 중 하나를 지정합니다. 기본값은 `INFO`입니다. |
 | `SYNC_ALERT_WEBHOOK_URL` | 구간을 건너뛸 때 알림을 보낼 주소입니다(2장의 10번 참고). |
 | `SYNC_DASHBOARD_API_KEY` | 다른 PC에서 대시보드를 쓸 때의 API 키입니다. `16`자 이상이어야 하며, 설정하면 모든 요청에 로그인(사용자 이름은 아무거나, 비밀번호 칸에 이 키)을 요구합니다. 키 값은 기록하지 않습니다(5장 참고). |
@@ -177,7 +178,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8081/api/global?action=sto
 
 ## 7. 시험
 
-가짜 DB 시험은 오라클 없이 실행합니다. 모두 `102`개입니다.
+가짜 DB 시험은 오라클 없이 실행합니다. 모두 `106`개입니다.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest tests.test_migration_utils tests.test_local_e2e tests.repro_issue_fix_test

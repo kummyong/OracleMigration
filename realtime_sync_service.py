@@ -32,6 +32,7 @@ from database import (
     get_db_connection,
     get_db_current_time,
     get_session_pool,
+    thick_mode_hint,
     get_upsert_keys,
 )
 from migration_utils import (
@@ -916,7 +917,7 @@ def acquire_connection_with_retry(pool, db_label, max_retries=3):
             return conn
         except Exception as e:
             last_exception = e
-            logging.warning(f"[{db_label}] 세션 풀 연결 획득/검증 실패 (시도 {attempt + 1}/{max_retries}): {e}")
+            logging.warning(f"[{db_label}] 세션 풀 연결 획득/검증 실패 (시도 {attempt + 1}/{max_retries}): {e}{thick_mode_hint(e)}")
             if conn:
                 try:
                     pool.drop(conn)

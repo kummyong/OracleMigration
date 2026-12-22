@@ -3,7 +3,7 @@
 Oracle DB(원본)에서 다른 Oracle DB(대상)로 데이터를 옮기는 파이썬 동기화 서비스입니다. 테이블마다 날짜 컬럼을 기준으로 새로 생기거나 바뀐 행을 주기적으로 읽어 대상에 반영합니다. 웹 대시보드에서 상태를 보고 시작·중지할 수 있습니다.
 
 - 테이블 구조가 같은 원본과 대상 사이의 **데이터**를 옮깁니다. 테이블을 만들거나 구조를 바꾸지는 않습니다.
-- Oracle Instant Client가 필요 없습니다. (`oracledb` Thin 모드)
+- 기본은 Oracle Instant Client가 필요 없는 `oracledb` Thin 모드입니다. 접속할 수 없는 DB라면 [Thick 모드](#thin-모드로-접속할-수-없을-때-thick-모드)를 씁니다.
 - 내부 동작과 변경 이력은 [HANDOVER.md](HANDOVER.md)에 자세히 있습니다.
 
 ## 실행 전에 꼭 확인하세요
@@ -44,6 +44,30 @@ Copy-Item config.py.example config.py
 - `TARGET_DB_USER`, `TARGET_DB_PASSWORD`, `TARGET_DB_DSN`
 
 운영에서는 `SYNC_ENV=production`도 설정하세요. 위 6개 중 하나라도 없으면 서비스가 시작되지 않습니다.
+
+#### Thin 모드로 접속할 수 없을 때 (Thick 모드)
+
+접속할 때 아래 오류가 나면 Oracle Instant Client를 쓰는 Thick 모드로 바꿔야 합니다.
+
+| 오류 | 원인 |
+|---|---|
+| `DPY-3010` | DB가 12.1보다 오래됨 (11g 등) |
+| `DPY-3015` | 계정이 오래된 비밀번호 방식을 씀 |
+| `DPY-3001`, `ORA-12660` | DB가 네트워크 암호화를 요구함 |
+
+1. Oracle 사이트에서 Instant Client **Basic** 패키지(Windows x64)를 받아 압축을 풉니다. 11.2 DB에 접속하려면 **19 버전**을 받으세요. 21 버전은 12.1 이상, 23 버전은 19 이상의 DB에만 접속합니다.
+2. `oci.dll`이 들어 있는 폴더를 `config.py`에 적습니다. 환경 변수 `ORACLE_CLIENT_LIB_DIR`로 지정해도 됩니다.
+
+```python
+ORACLE_CLIENT_LIB_DIR = r'C:\oracle\instantclient_19_28'
+```
+
+3. 서비스를 다시 시작합니다. 로그에 `Oracle Thick 모드를 사용합니다`가 나오면 적용된 것입니다.
+
+- 원본과 대상 모두 같은 Instant Client로 접속합니다. 두 DB의 버전을 모두 지원하는 것을 고르세요.
+- `DPI-1047`이 나오면 폴더 경로, 파이썬이 64비트인지, Visual C++ 재배포 패키지가 설치되어 있는지 확인하세요.
+- Linux에서는 `LD_LIBRARY_PATH`에 폴더를 넣고 값을 `auto`로 지정합니다.
+- `dev_tools/`의 시험용 스크립트는 Thin 모드만 씁니다.
 
 ### 3. 테이블 목록 만들기
 
@@ -162,6 +186,7 @@ python reprocess_skipped.py --run 1
 | 이름 | 설명 |
 |---|---|
 | `SYNC_ENV` | `production`/`prod` 또는 `development`/`dev`. 비워 두면 개발 모드이고, 그 밖의 값이면 시작하지 않습니다. |
+| `ORACLE_CLIENT_LIB_DIR` | Thick 모드에 쓸 Oracle Instant Client 폴더. 비워 두면 Thin 모드 |
 | `SYNC_LOG_LEVEL` | `DEBUG`, `INFO`(기본), `WARNING`, `ERROR` |
 | `SYNC_ALERT_WEBHOOK_URL` | 구간을 건너뛸 때 알림을 보낼 주소 |
 | `SYNC_DASHBOARD_BIND` | 대시보드를 열 주소 (기본 `127.0.0.1`) |

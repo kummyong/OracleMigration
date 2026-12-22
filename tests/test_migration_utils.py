@@ -691,5 +691,55 @@ class MigrationUtilsTests(unittest.TestCase):
         self.assertTrue(any('"REG_DT"' in sql for sql in captured))
 
 
+class ThickModeTests(unittest.TestCase):
+    def _patch(self, lib_dir="", env=None, init_error=None):
+        import database as db
+
+        driver = mock.Mock()
+        driver.clientversion.return_value = (19, 28, 0, 0, 0)
+        driver.init_oracle_client.side_effect = init_error
+        env_vars = {k: v for k, v in os.environ.items() if k != "ORACLE_CLIENT_LIB_DIR"}
+        if env is not None:
+            env_vars["ORACLE_CLIENT_LIB_DIR"] = env
+        for patcher in (
+            mock.patch.object(db, "cx_Oracle", driver),
+            mock.patch.object(db, "_thick_mode_ready", False),
+            mock.patch.object(db.app_config, "ORACLE_CLIENT_LIB_DIR", lib_dir, create=True),
+            mock.patch.dict(os.environ, env_vars, clear=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return db, driver
+
+    CONFIG = {"user": "u", "password": "p", "dsn": "d"}
+
+    def test_thin_mode_by_default(self):
+        db, driver = self._patch()
+        db.get_db_connection(self.CONFIG)
+        driver.init_oracle_client.assert_not_called()
+        self.assertIn("ORACLE_CLIENT_LIB_DIR", db.thick_mode_hint(Exception("DPY-3010: connections to this server version")))
+        self.assertEqual(db.thick_mode_hint(Exception("ORA-01017: invalid username/password")), "")
+
+    def test_thick_mode_initialized_once_before_first_connection(self):
+        db, driver = self._patch(lib_dir="C:/from_config", env='"C:/from env"')
+        db.get_session_pool(self.CONFIG)
+        db.get_db_connection(self.CONFIG)
+        driver.init_oracle_client.assert_called_once_with(lib_dir="C:/from env")
+        names = [c[0] for c in driver.method_calls]
+        self.assertLess(names.index("init_oracle_client"), names.index("create_pool"))
+        self.assertEqual(db.thick_mode_hint(Exception("DPY-3010")), "")
+
+    def test_thick_mode_failure_does_not_fall_back_to_thin(self):
+        db, driver = self._patch(lib_dir="C:/wrong", init_error=Exception("DPI-1047: Cannot locate"))
+        with self.assertRaisesRegex(RuntimeError, "C:/wrong.*DPI-1047"):
+            db.get_db_connection(self.CONFIG)
+        driver.connect.assert_not_called()
+
+    def test_thick_mode_connect_errors_count_as_connection_errors(self):
+        for code in ("ORA-12545", "ORA-12560", "ORA-01034", "ORA-12541"):
+            self.assertTrue(mu.is_connection_error(Exception(f"{code}: x")), code)
+        self.assertFalse(mu.is_connection_error(Exception("ORA-00001: unique constraint")))
+
+
 if __name__ == "__main__":
     unittest.main()
