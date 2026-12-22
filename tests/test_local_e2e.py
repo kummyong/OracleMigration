@@ -1169,7 +1169,7 @@ class LocalE2ETests(unittest.TestCase):
         self.assertFalse(rss._has_valid_date_column({}))
 
     def test_main_loop_never_runs_table_without_date_column(self):
-        """date_column이 CHECK_ME이거나 빠진 테이블은 켜져 있어도 실행하지 않고, [재개]를 눌러도 다시 중지 상태로 둬야 함."""
+        """date_column이 CHECK_ME이거나 빠진 테이블은 켜져 있어도 실행하지 않고, 다시 켜도 중지 상태로 둬야 함."""
         now = datetime.now().replace(microsecond=0)
         for name in ("TB_OK", "TB_NODATE", "TB_MISSING"):
             self.source_store.create_table(name, ["ID", "D"], pks=["ID"], rows=[])
@@ -1216,7 +1216,7 @@ class LocalE2ETests(unittest.TestCase):
                 self.assertEqual((info["status"], info["enabled"]), ("paused", False))
                 self.assertEqual(info["message"], rss.DATE_COLUMN_MISSING_MESSAGE)
 
-            with rss.cycle_status_lock:  # 대시보드 [재개]와 같은 상태 변경
+            with rss.cycle_status_lock:  # API resume과 같은 상태 변경
                 rss.cycle_status["tables"]["TB_NODATE"].update({"enabled": True, "status": "pending", "message": "재개됨 (대기 중)"})
             rss.wakeup_event.set()
             start = synced.count("TB_OK")
@@ -2048,6 +2048,142 @@ class LocalE2ETests(unittest.TestCase):
         cfg.update({"hint_index_column": "EVT_DT", "index_scan_gap_minutes": None, "reconcile_interval_minutes": 0})
         rss.sync_single_table(cfg, now, self.source_pool, self.target_pool)
         self.assertIn(rss.cycle_status["tables"]["TB_LATE"]["status"], ("success", "no_data"))
+
+    def _render_rows(self, tables, is_running):
+        generate_html_dashboard({"tables": tables}, 30, self.dashboard_path, is_running)
+        with open(self.dashboard_path, encoding="utf-8") as f:
+            page = f.read()
+        body = page.split("<tbody>")[1].split("</tbody>")[0]
+        return page, dict(zip(sorted(tables), body.split("<tr>")[1:]))
+
+    def test_dashboard_status_and_buttons_match_what_will_run(self):
+        """전체 중지 상태에서 '대기'·[중지]로 보여 주기가 지나면 실행될 것처럼 읽히지 않아야 함."""
+        tables = {
+            "TB_A": {"status": "pending", "message": "다음 회차에 동기화", "enabled": True},
+            "TB_B": {"status": "success", "message": "성공 (처리: 3)", "enabled": True},
+            "TB_C": {"status": "paused", "message": rss.TABLE_OFF_MESSAGE, "enabled": False},
+        }
+        page, rows = self._render_rows(tables, False)
+        self.assertIn("전체 중지 상태입니다", page)
+        self.assertIn("테이블 2개를", page)
+        self.assertIn(">중지됨</td>", rows["TB_A"])
+        self.assertNotIn("다음 회차", rows["TB_A"])
+        self.assertIn(">성공</td>", rows["TB_B"])  # 이미 나온 결과는 그대로
+        for row in rows.values():
+            self.assertIn(">시작</button>", row)
+            self.assertNotIn(">중지</button>", row)
+
+        page, rows = self._render_rows(tables, True)
+        self.assertNotIn("전체 중지 상태입니다", page)
+        self.assertIn(">대기</td>", rows["TB_A"])
+        self.assertIn(">중지</button>", rows["TB_A"])
+        self.assertIn(">시작</button>", rows["TB_C"])
+
+        tables["TB_A"]["held"] = True
+        page, rows = self._render_rows(tables, True)
+        self.assertIn("일부 테이블만 실행 중", page)
+        self.assertIn("나머지 1개", page)
+        self.assertIn(">중지됨</td>", rows["TB_A"])
+        self.assertIn(">시작</button>", rows["TB_A"])
+        self.assertIn(">중지</button>", rows["TB_B"])
+
+        tables["TB_B"]["enabled"] = False  # 하나만 시작했던 테이블을 [중지]
+        page, _ = self._render_rows(tables, True)
+        self.assertIn("실행 중인 테이블이 없습니다", page)
+
+    def _start_api_with_tables(self, running):
+        port = self._start_api()
+        rss.SERVICE_RUNNING = running
+        with rss.cycle_status_lock:
+            rss.cycle_status = {"tables": {
+                "TB_A": {"status": "pending", "message": "", "enabled": True},
+                "TB_B": {"status": "pending", "message": "", "enabled": True},
+                "TB_OFF": {"status": "paused", "message": "", "enabled": False},
+                "TB_NODATE": {"status": "paused", "message": "", "enabled": False, "no_date_column": True},
+            }}
+        with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
+            json.dump([{"table_name": t, "enabled": i["enabled"]} for t, i in rss.cycle_status["tables"].items()], f)
+
+        def post(path):
+            return self._call(port, path, "POST", {"X-Sync-Dashboard": "1"})
+
+        def runnable():
+            return [t for t, i in rss.cycle_status["tables"].items() if i["enabled"] and not i.get("held")]
+        return post, runnable
+
+    def test_api_start_table_runs_only_that_table_when_all_stopped(self):
+        post, runnable = self._start_api_with_tables(running=False)
+        self.assertEqual(post("/api/toggle?table=TB_NODATE&action=start"), 400)
+        self.assertEqual(post("/api/toggle?table=NOPE&action=start"), 400)
+        self.assertFalse(rss.SERVICE_RUNNING)
+
+        self.assertEqual(post("/api/toggle?table=TB_A&action=start"), 200)
+        self.assertTrue(rss.SERVICE_RUNNING)
+        self.assertEqual(runnable(), ["TB_A"])
+        self.assertEqual(post("/api/set_interval?value=60"), 200)
+        self.assertFalse(rss.load_service_config()["service_running"])  # 재시작 때 나머지까지 실행되지 않게
+
+        self.assertEqual(post("/api/toggle?table=TB_OFF&action=start"), 200)
+        self.assertEqual(runnable(), ["TB_A", "TB_OFF"])
+        with open(self.tables_cfg_path, encoding="utf-8") as f:
+            saved = {c["table_name"]: c["enabled"] for c in json.load(f)}
+        self.assertEqual(saved, {"TB_A": True, "TB_B": True, "TB_OFF": True, "TB_NODATE": False})
+
+        self.assertEqual(post("/api/global?action=start_all"), 200)
+        self.assertEqual(runnable(), ["TB_A", "TB_B", "TB_OFF"])
+        self.assertTrue(rss.load_service_config()["service_running"])
+
+        self.assertEqual(post("/api/global?action=stop_all"), 200)
+        self.assertEqual(post("/api/toggle?table=TB_B&action=start"), 200)
+        self.assertEqual(runnable(), ["TB_B"])
+
+    def test_api_start_and_resume_while_running_or_stopped(self):
+        post, runnable = self._start_api_with_tables(running=True)
+        self.assertEqual(post("/api/toggle?table=TB_OFF&action=start"), 200)
+        self.assertEqual(runnable(), ["TB_A", "TB_B", "TB_OFF"])  # 실행 중이면 다른 테이블은 그대로
+        self.assertEqual(post("/api/toggle?table=TB_OFF&action=stop"), 200)
+        rss.SERVICE_RUNNING = False
+        self.assertEqual(post("/api/toggle?table=TB_OFF&action=resume"), 200)
+        self.assertFalse(rss.SERVICE_RUNNING)  # resume은 전과 같이 전체 중지를 풀지 않음
+
+    def test_main_loop_runs_only_started_table(self):
+        now = datetime.now().replace(microsecond=0)
+        with open(self.tables_cfg_path, "w", encoding="utf-8") as f:
+            json.dump([{"table_name": t, "enabled": True, "primary_keys": ["ID"], "date_column": "D"} for t in ("TB_A", "TB_B")], f)
+        pools = iter([self.source_pool, self.target_pool])
+        synced = []
+
+        def wait_for(cond):
+            deadline = time.monotonic() + 3
+            while not cond() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(cond())
+
+        rss.SERVICE_RUNNING = False
+        rss.SYNC_INTERVAL_SECONDS = 0
+        with mock.patch.multiple(
+            rss,
+            sync_single_table=lambda cfg, *a: synced.append(cfg["table_name"]),
+            get_db_current_time=lambda *a, **k: now,
+            get_session_pool=lambda *a, **k: next(pools),
+            start_api_server=lambda port=8081: mock.Mock(),
+        ):
+            loop = threading.Thread(target=rss.main_service_loop, daemon=True)
+            loop.start()
+            try:
+                wait_for(lambda: "TB_B" in rss.cycle_status["tables"] and rss.cycle_status.get("last_updated"))
+                time.sleep(0.1)
+                self.assertEqual(synced, [])  # 전체 중지 상태에서는 주기가 지나도 실행 안 함
+                rss._start_table("TB_A")
+                wait_for(lambda: len(synced) >= 3)
+                self.assertEqual(set(synced), {"TB_A"})
+                rss._start_table("TB_B")
+                wait_for(lambda: "TB_B" in synced)
+            finally:
+                rss.shutdown_event.set()
+                rss.wakeup_event.set()
+                loop.join(5)
+        self.assertFalse(loop.is_alive())
 
     def test_dashboard_shows_last_reconcile(self):
         status = {"tables": {"TB_X": {"status": "success", "enabled": True, "last_sync_time": "2026-12-19 10:00:00",

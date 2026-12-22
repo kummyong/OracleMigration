@@ -79,6 +79,35 @@ def save_service_config(config):
             logging.error(f"Failed to save service config: {e}")
 
 
+def _save_service_state():
+    """실행 여부와 주기를 파일에 저장합니다.
+
+    일부 테이블만 [시작]한 상태는 저장하지 않고 '중지'로 남깁니다. 어떤 테이블을 멈춰 두었는지는
+    메모리에만 있어, 실행 중으로 저장하면 재시작했을 때 나머지 테이블까지 모두 실행되기 때문입니다.
+    """
+    with cycle_status_lock:
+        partial = any(t.get("held") and t.get("enabled", True) for t in cycle_status["tables"].values())
+    with service_state_lock:
+        state = {"service_running": SERVICE_RUNNING and not partial, "sync_interval": SYNC_INTERVAL_SECONDS}
+    save_service_config(state)
+
+
+def _start_table(table_name):
+    """테이블 하나를 시작합니다. 전체 중지 상태였으면 이 테이블만 실행하고 나머지는 멈춰 둡니다(held)."""
+    global SERVICE_RUNNING
+    with cycle_status_lock, service_state_lock:
+        tables = cycle_status["tables"]
+        if not SERVICE_RUNNING:
+            for name, info in tables.items():
+                info["held"] = name != table_name
+            SERVICE_RUNNING = True
+        info = tables[table_name]
+        info["held"] = False
+        info["enabled"] = True
+        if info.get("status") not in ("in_progress", "reconciling"):  # 진행 중인 작업의 표시는 덮어쓰지 않음
+            info.update({"status": "pending", "message": "시작됨 (곧 동기화합니다)"})
+
+
 # 초기값 로드
 _s_config = load_service_config()
 SERVICE_RUNNING = bool(_s_config.get("service_running", False))
@@ -101,6 +130,8 @@ RECONCILE_MAX_WORKERS = 1
 CLOCK_TOLERANCE_MINUTES = 5
 # date_column이 없거나 자동 설정의 자리표시(CHECK_ME)인 테이블에 대시보드에 보일 안내
 DATE_COLUMN_MISSING_MESSAGE = "날짜 컬럼 미설정 - tables_config.json의 date_column을 지정한 뒤 재시작하세요"
+# 테이블별로 중지해 둔 테이블에 대시보드에 보일 안내
+TABLE_OFF_MESSAGE = "중지한 테이블 ([전체 시작]에도 포함되지 않음)"
 # 운영 모드(SYNC_ENV=production 또는 prod)에서 반드시 환경 변수로 받아야 하는 접속 정보
 REQUIRED_CREDENTIAL_ENV_VARS = (
     "SOURCE_DB_USER",
@@ -531,25 +562,40 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
             table_name = query.get("table", [None])[0]
             action = query.get("action", [None])[0]
 
-            if table_name and action in ("stop", "resume"):
-                new_state = action == "resume"
+            if table_name and action in ("start", "stop", "resume"):
+                # start: 전체 중지 상태여도 이 테이블을 바로 실행. resume: 켜 두기만 하고 전체 중지는 풀지 않음.
+                new_state = action != "stop"
                 found = False
                 status_copy = None
 
                 with cycle_status_lock:
-                    if table_name in cycle_status["tables"]:
+                    no_date_column = cycle_status["tables"].get(table_name, {}).get("no_date_column", False)
+                if action == "start" and no_date_column:
+                    self._send_json(400, {"success": False, "message": DATE_COLUMN_MISSING_MESSAGE})
+                    return
+
+                with cycle_status_lock:
+                    known = table_name in cycle_status["tables"]
+                if action == "start" and known:
+                    _start_table(table_name)
+                    found = True
+                    with cycle_status_lock:
+                        status_copy = copy.deepcopy(cycle_status)
+                elif known:
+                    with cycle_status_lock:
                         found = True
                         cycle_status["tables"][table_name]["enabled"] = new_state
+                        cycle_status["tables"][table_name]["held"] = False
                         if not new_state:
                             cycle_status["tables"][table_name]["status"] = "paused"
-                            cycle_status["tables"][table_name]["message"] = "사용자에 의해 중지됨"
+                            cycle_status["tables"][table_name]["message"] = TABLE_OFF_MESSAGE
                         else:
                             cycle_status["tables"][table_name]["status"] = "pending"
                             cycle_status["tables"][table_name]["message"] = "재개됨 (대기 중)"
                         status_copy = copy.deepcopy(cycle_status)
 
                 if found:
-                    logging.info(f"[API] Table {table_name} set to {'ENABLED' if new_state else 'DISABLED'}")
+                    logging.info(f"[API] Table {table_name} set to {'ENABLED' if new_state else 'DISABLED'} (action={action})")
                     with config_file_lock:
                         try:
                             with open(TABLES_CONFIG_FILE, "r", encoding="utf-8-sig") as f:
@@ -566,6 +612,10 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
                         cur_interval = SYNC_INTERVAL_SECONDS
                         cur_running = SERVICE_RUNNING
 
+                    if action == "start":
+                        _save_service_state()
+                        wakeup_event.set()
+
                     generate_html_dashboard(status_copy, cur_interval, DASHBOARD_ABS_PATH, cur_running)
                     self._send_json(200, {"success": True})
                     return
@@ -576,13 +626,17 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
         if parsed_path.path == "/api/global":
             action = query.get("action", [None])[0]
             if action in ("start_all", "stop_all"):
+                if action == "start_all":
+                    with cycle_status_lock:
+                        for info in cycle_status["tables"].values():
+                            info["held"] = False
                 with service_state_lock:
                     SERVICE_RUNNING = action == "start_all"
                     cur_running = SERVICE_RUNNING
                     cur_interval = SYNC_INTERVAL_SECONDS
 
                 logging.info(f"[API] 전체 서비스 {'시작' if cur_running else '중지'} 명령 수신")
-                save_service_config({"service_running": cur_running, "sync_interval": cur_interval})
+                _save_service_state()
                 wakeup_event.set()
 
                 with cycle_status_lock:
@@ -606,7 +660,7 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
                         cur_interval = SYNC_INTERVAL_SECONDS
 
                     logging.info(f"[API] 동기화 주기 변경: {cur_interval}초")
-                    save_service_config({"service_running": cur_running, "sync_interval": cur_interval})
+                    _save_service_state()
                     wakeup_event.set()
 
                     with cycle_status_lock:
@@ -1287,7 +1341,7 @@ def main_service_loop():
         cycle_status["tables"] = {}
         for config in enriched_configs:
             is_enabled = config.get("enabled", True)
-            message = "대기" if is_enabled else "사용자에 의해 중지됨"
+            message = "다음 회차에 동기화" if is_enabled else TABLE_OFF_MESSAGE
             if not _has_valid_date_column(config):
                 logging.warning(f"[{config['table_name']}] date_column이 없거나 CHECK_ME라 동기화에서 제외합니다. tables_config.json에서 날짜 컬럼을 지정하세요.")
                 is_enabled = False
@@ -1296,6 +1350,8 @@ def main_service_loop():
                 "status": "pending" if is_enabled else "paused",
                 "message": message,
                 "enabled": is_enabled,
+                "held": False,
+                "no_date_column": not _has_valid_date_column(config),
                 "consecutive_failures": 0,
             }
 
@@ -1354,6 +1410,8 @@ def main_service_loop():
                         t_name = config["table_name"]
                         if not cycle_status["tables"][t_name].get("enabled", True):
                             logging.debug(f"[{t_name}] 중지 상태이므로 이번 사이클에서 제외합니다.")
+                        elif cycle_status["tables"][t_name].get("held"):
+                            logging.debug(f"[{t_name}] 선택한 테이블만 실행 중이라 이번 사이클에서 제외합니다.")
                         elif not _has_valid_date_column(config):
                             # [재개]를 눌러도 날짜 컬럼이 없으면 실행하지 않고 다시 중지 상태로 둡니다.
                             cycle_status["tables"][t_name].update(
