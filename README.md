@@ -164,7 +164,7 @@ python reprocess_skipped.py --run 1
 | `SYNC_LOG_LEVEL` | `DEBUG`, `INFO`(기본), `WARNING`, `ERROR` |
 | `SYNC_ALERT_WEBHOOK_URL` | 구간을 건너뛸 때 알림을 보낼 주소 |
 | `SYNC_DASHBOARD_BIND` | 대시보드를 열 주소 (기본 `127.0.0.1`) |
-| `SYNC_DASHBOARD_API_KEY` | 다른 PC에서 접속할 때 쓰는 키 (16자 이상) |
+| `SYNC_DASHBOARD_API_KEY` | 다른 PC에서 접속할 때 쓰는 키 (16자 이상). 같은 IP에서 틀린 키를 1분 안에 5번 보내면 60초 동안 막히며, 그동안은 올바른 키로도 접속할 수 없습니다. |
 | `SYNC_DASHBOARD_CERT_FILE`, `SYNC_DASHBOARD_KEY_FILE` | HTTPS 인증서와 개인 키 파일 경로 |
 
 다른 PC에서 대시보드를 쓰는 방법과 HTTPS, API 주소는 [HANDOVER.md 5장](HANDOVER.md#5-대시보드와-api)에 있습니다.

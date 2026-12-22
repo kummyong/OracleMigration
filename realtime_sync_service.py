@@ -628,6 +628,7 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
             return False
         client_ip = self.client_address[0]
         now = time.monotonic()
+        retry_after = None
         with self._auth_lock:
             failures = getattr(self.server, "_auth_failures", None)
             if failures is None:
@@ -643,14 +644,16 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
             entry = failures.get(client_ip)
             if entry and now < entry["blocked_until"]:
                 retry_after = max(1, int(math.ceil(entry["blocked_until"] - now)))
-                body = json.dumps({"success": False, "message": "Too many failed attempts"}, ensure_ascii=False).encode("utf-8")
-                self.send_response(429)
-                self.send_header("Retry-After", str(retry_after))
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return True
+        if retry_after is not None:
+            # 전송이 느린 접속 하나가 다른 요청의 인증을 막지 않게 잠금을 푼 뒤 응답합니다.
+            body = json.dumps({"success": False, "message": "Too many failed attempts"}, ensure_ascii=False).encode("utf-8")
+            self.send_response(429)
+            self.send_header("Retry-After", str(retry_after))
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
 
         auth = self.headers.get("Authorization") or ""
         supplied = ""

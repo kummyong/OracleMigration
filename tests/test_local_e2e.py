@@ -1675,6 +1675,24 @@ class LocalE2ETests(unittest.TestCase):
         with mock.patch.object(rss.time, "monotonic", return_value=future):
             self.assertEqual(self._call(port, "/dashboard.html", headers=self._basic(self.TEST_API_KEY)), 200)
 
+    def test_blocked_response_is_sent_without_holding_auth_lock(self):
+        self._with_api_env(SYNC_DASHBOARD_API_KEY=self.TEST_API_KEY)
+        port = self._start_api()
+        wrong = self._basic("wrong-key-wrong-key")
+        for _ in range(rss.AUTH_FAILURE_LIMIT):
+            self.assertEqual(self._call(port, "/dashboard.html", headers=wrong), 401)
+        lock_held = []
+        original = rss.DashboardAPIHandler.send_response
+
+        def spy(handler, code, message=None):
+            if code == 429:
+                lock_held.append(handler._auth_lock.locked())
+            original(handler, code, message)
+
+        with mock.patch.object(rss.DashboardAPIHandler, "send_response", spy):
+            self.assertEqual(self._call(port, "/dashboard.html", headers=wrong), 429)
+        self.assertEqual(lock_held, [False])
+
     def test_make_cert_falls_back_to_openssl_without_cryptography(self):
         import ssl, sys
         if not self._find_openssl():
