@@ -44,6 +44,8 @@ HTML_TEMPLATE = """
         .summary-box {{ background-color: #e9ecef; padding: 15px 20px; border-radius: 5px; margin-bottom: 25px; border: 1px solid #ced4da; }}
         .summary-box h2 {{ margin-top: 0; border-bottom: none; font-size: 1.2em; }}
         .summary-box p {{ margin: 5px 0 0; font-size: 1.1em; }}
+        .stopped-notice {{ background-color: #f8d7da; color: #721c24; border: 1px solid #f1b0b7; padding: 12px 20px; border-radius: 5px; margin-bottom: 20px; }}
+        .partial-notice {{ background-color: #fff3cd; color: #856404; border: 1px solid #ffe69c; padding: 12px 20px; border-radius: 5px; margin-bottom: 20px; }}
         .service-status {{ font-weight: bold; padding: 3px 8px; border-radius: 4px; }}
         .status-running {{ color: #28a745; border: 1px solid #28a745; }}
         .status-stopped {{ color: #dc3545; border: 1px solid #dc3545; }}
@@ -72,11 +74,20 @@ HTML_TEMPLATE = """
             </div>
         </div>
         
+        {notice}
+
         <p class="timestamp">마지막 업데이트: {last_updated}</p>
         
         <script>
+            const serviceRunning = {service_running_js};
             async function toggleTable(tableName, action) {{
-                if (!confirm(`테이블 ${{tableName}}을(를) ${{action === 'stop' ? '중지' : '재개'}}하시겠습니까?`)) return;
+                let msg = `테이블 ${{tableName}}의 동기화를 시작하시겠습니까?`;
+                if (action === 'stop') {{
+                    msg = `테이블 ${{tableName}}의 동기화를 중지하시겠습니까?\n중지한 테이블은 [전체 시작]에도 포함되지 않습니다.`;
+                }} else if (!serviceRunning) {{
+                    msg = `테이블 ${{tableName}}만 동기화를 시작하시겠습니까?\n다른 테이블은 중지 상태로 둡니다.`;
+                }}
+                if (!confirm(msg)) return;
                 try {{
                     const url = `/api/toggle?table=${{encodeURIComponent(tableName)}}&action=${{encodeURIComponent(action)}}`;
                     const response = await fetch(url, {{ method: 'POST', headers: {{ 'X-Sync-Dashboard': '1' }} }});
@@ -155,8 +166,9 @@ HTML_TEMPLATE = """
                 <li><strong style="color:#155724;">성공</strong>: 기간 내 변경 데이터를 성공적으로 동기화했습니다.</li>
                 <li><strong style="color:#555;">변경 없음</strong>: 기간 내 변경된 데이터가 없습니다.</li>
                 <li><strong style="color:#004085;">진행중</strong>: 현재 동기화 작업이 진행중입니다.</li>
-                <li><strong style="color:#856404;">중지됨</strong>: 사용자에 의해 동기화가 일시 중지되었습니다.</li>
-                <li><strong style="color:#721c24;">일시적 실패</strong>: 동기화 중 오류가 발생했습니다. 다음 주기에 재시도합니다.</li>
+                <li><strong style="color:#856404;">중지됨</strong>: 동기화 주기가 지나도 실행되지 않습니다. [시작]을 누르면 그 테이블을 동기화합니다.</li>
+                <li><strong>대기</strong>: 곧 시작하거나 다음 회차에 동기화합니다.</li>
+                <li><strong style="color:#721c24;">일시적 실패</strong>: 동기화 중 오류가 발생했습니다. 실행 중인 테이블이면 다음 주기에 재시도합니다.</li>
                 <li><strong style="color:#dc3545;">영구 실패</strong>: 반복적인 오류로 인해 특정 데이터 구간을 건너뛰었습니다. 로그 확인이 필요합니다.</li>
             </ul>
         </div>
@@ -169,7 +181,37 @@ HTML_TEMPLATE = """
 def generate_html_dashboard(status_data, interval, output_path, is_running=False):
     """주어진 상태 데이터로 HTML 대시보드 파일을 안전하게 생성합니다."""
 
-    service_status_text = "서비스 실행 중" if is_running else "서비스 중지됨"
+    tables = [d for d in status_data.get('tables', {}).values() if d]
+    enabled_count = sum(1 for d in tables if d.get('enabled') is not False)
+    # held: 테이블 하나만 [시작]해서 나머지를 멈춰 둔 상태
+    held_count = sum(1 for d in tables if d.get('enabled') is not False and d.get('held'))
+    notice_html = ""
+    if not is_running:
+        service_status_text = "전체 중지됨"
+        if enabled_count:
+            next_step = (
+                f"[전체 시작]을 누르면 테이블 {enabled_count}개를, 테이블의 [시작]을 누르면 그 테이블만 동기화합니다."
+            )
+        else:
+            next_step = "[전체 시작]에 포함된 테이블이 없습니다. 동기화할 테이블의 [시작]을 누르세요."
+        notice_html = (
+            '<div class="stopped-notice"><strong>전체 중지 상태입니다.</strong> '
+            f"동기화 주기가 지나도 실행되지 않습니다. {next_step}</div>"
+        )
+    elif tables and enabled_count == held_count:
+        service_status_text = "실행 중인 테이블 없음"
+        notice_html = (
+            '<div class="partial-notice"><strong>실행 중인 테이블이 없습니다.</strong> '
+            "동기화할 테이블의 [시작]을 누르세요.</div>"
+        )
+    elif held_count:
+        service_status_text = "일부 테이블만 실행 중"
+        notice_html = (
+            '<div class="partial-notice"><strong>선택한 테이블만 실행 중입니다.</strong> '
+            f"나머지 {held_count}개는 [시작]이나 [전체 시작]을 누를 때까지 실행되지 않습니다.</div>"
+        )
+    else:
+        service_status_text = "서비스 실행 중"
     service_status_class = "status-running" if is_running else "status-stopped"
 
     updated_tables_count = status_data.get('updated_tables_count')
@@ -208,10 +250,19 @@ def generate_html_dashboard(status_data, interval, output_path, is_running=False
         status_key = str(data.get('status', 'pending'))
         if data.get('enabled') is False:
             status_key = 'paused'
+        # 다음 회차에 실제로 실행될 테이블인지. 버튼은 이 값에 맞춰 [중지] 또는 [시작]으로 보입니다.
+        is_active = is_running and data.get('enabled') is not False and not data.get('held')
+        waiting_for_start = status_key == 'pending' and not is_active
+        if waiting_for_start:
+            # '대기'로 보이면 주기가 지나면 실행될 것처럼 읽힙니다. 이미 나온 결과(성공, 실패 등)는 그대로 보여 줍니다.
+            status_key = 'paused'
 
         safe_status_key = status_key if status_key in status_map else 'pending'
         status_text = html.escape(status_map.get(status_key, status_key))
-        message = html.escape(str(data.get('message', '대기')))
+        if waiting_for_start:
+            message = "[시작]을 누르면 동기화합니다"
+        else:
+            message = html.escape(str(data.get('message', '대기')))
         status_class = f"status-{safe_status_key}"
 
         duration = f"{data.get('duration', 0):.2f}" if data.get('duration') is not None else "N/A"
@@ -232,10 +283,10 @@ def generate_html_dashboard(status_data, interval, output_path, is_running=False
         processed_str = html.escape(str(processed)) if processed != '' else 'N/A'
         errors_str = html.escape(str(errors)) if errors != '' else '0'
 
-        if status_key == 'paused':
+        if not is_active:
             action_btn = (
                 f'<button class="btn btn-resume" data-table="{safe_table_name}" '
-                f'onclick="toggleTable(this.dataset.table, \'resume\')">재개</button>'
+                f'onclick="toggleTable(this.dataset.table, \'start\')">시작</button>'
             )
         else:
             action_btn = (
@@ -265,6 +316,8 @@ def generate_html_dashboard(status_data, interval, output_path, is_running=False
         last_updated=safe_last_updated,
         summary_section=summary_section_html,
         table_rows="\n".join(table_rows),
+        notice=notice_html,
+        service_running_js="true" if is_running else "false",
         service_status_text=service_status_text,
         service_status_class=service_status_class,
     )
