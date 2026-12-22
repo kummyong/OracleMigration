@@ -55,8 +55,8 @@ Copy-Item config.py.example config.py
 | `DPY-3015` | 계정이 오래된 비밀번호 방식을 씀 |
 | `DPY-3001`, `ORA-12660` | DB가 네트워크 암호화를 요구함 |
 
-1. Oracle 사이트에서 Instant Client **Basic** 패키지(Windows x64)를 받아 압축을 풉니다. 11.2 DB에 접속하려면 **19 버전**을 받으세요. 21 버전은 12.1 이상, 23 버전은 19 이상의 DB에만 접속합니다.
-2. `oci.dll`이 들어 있는 폴더를 `config.py`에 적습니다. 환경 변수 `ORACLE_CLIENT_LIB_DIR`로 지정해도 됩니다.
+1. PC에 Oracle Client가 이미 설치되어 있으면(64비트) 그것을 씁니다. 없으면 Oracle 사이트에서 Instant Client **Basic** 패키지(Windows x64)를 받아 압축을 풉니다. 11.2 DB에 접속하려면 **19 버전**을 받으세요. 21 버전은 12.1 이상, 23 버전은 19 이상의 DB에만 접속합니다.
+2. `oci.dll`이 들어 있는 폴더를 `config.py`에 적습니다. 설치형 Oracle Client는 보통 설치 폴더 아래의 `bin`입니다. `where.exe oci.dll`로 찾을 수 있습니다. 환경 변수 `ORACLE_CLIENT_LIB_DIR`로 지정해도 됩니다.
 
 ```python
 ORACLE_CLIENT_LIB_DIR = r'C:\oracle\instantclient_19_28'
@@ -64,7 +64,8 @@ ORACLE_CLIENT_LIB_DIR = r'C:\oracle\instantclient_19_28'
 
 3. 서비스를 다시 시작합니다. 로그에 `Oracle Thick 모드를 사용합니다`가 나오면 적용된 것입니다.
 
-- 원본과 대상 모두 같은 Instant Client로 접속합니다. 두 DB의 버전을 모두 지원하는 것을 고르세요.
+- `PATH`에 등록된 Oracle Client를 그대로 쓰려면 값을 `auto`로 지정합니다.
+- 원본과 대상 모두 같은 Oracle Client로 접속합니다. 두 DB의 버전을 모두 지원하는 것을 고르세요.
 - `DPI-1047`이 나오면 폴더 경로, 파이썬이 64비트인지, Visual C++ 재배포 패키지가 설치되어 있는지 확인하세요.
 - Linux에서는 `LD_LIBRARY_PATH`에 폴더를 넣고 값을 `auto`로 지정합니다.
 - `dev_tools/`의 시험용 스크립트는 Thin 모드만 씁니다.
