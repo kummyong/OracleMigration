@@ -1453,28 +1453,70 @@ class LocalE2ETests(unittest.TestCase):
         self.assertEqual(rss.get_dashboard_api_key(), "")  # 16자 미만이면 키 인증을 켜지 않음
 
     # --- 대시보드 HTTPS ---
+    _cached_cert_pem = None
+
+    @staticmethod
+    def _find_openssl():
+        import shutil
+        openssl_bin = shutil.which("openssl")
+        if openssl_bin:
+            return openssl_bin
+        if os.name == "nt":
+            candidate = r"C:\Program Files\Git\usr\bin\openssl.exe"
+            if os.path.exists(candidate):
+                return candidate
+        return None
+
+    def _make_cert_with_openssl(self, cert_path, key_path):
+        import subprocess
+        openssl_bin = self._find_openssl()
+        if not openssl_bin:
+            self.skipTest("HTTPS 시험용 인증서를 만들 cryptography 또는 openssl이 없습니다.")
+        subprocess.run(
+            [
+                openssl_bin, "req", "-x509",
+                "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-keyout", key_path, "-out", cert_path,
+                "-days", "1", "-subj", "/CN=localhost",
+                "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            ],
+            check=True, capture_output=True,
+        )
+
     def _make_cert(self):
         """시험용 자체 서명 인증서(127.0.0.1·localhost)를 임시 폴더에 만들고 (인증서, 개인 키) 경로를 돌려줍니다."""
-        import ipaddress
-        from cryptography import x509
-        from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import ec
-        from cryptography.x509.oid import NameOID
-        from datetime import timezone
-        key = ec.generate_private_key(ec.SECP256R1())
-        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
-        now = datetime.now(timezone.utc)
-        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
-                .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5))
-                .not_valid_after(now + timedelta(days=1))
-                .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
-                .sign(key, hashes.SHA256()))
         cert_path = os.path.join(self.temp_dir.name, "dashboard.crt")
         key_path = os.path.join(self.temp_dir.name, "dashboard.key")
+        if type(self)._cached_cert_pem is None:
+            try:
+                import ipaddress
+                from cryptography import x509
+                from cryptography.hazmat.primitives import hashes, serialization
+                from cryptography.hazmat.primitives.asymmetric import ec
+                from cryptography.x509.oid import NameOID
+                from datetime import timezone
+                key = ec.generate_private_key(ec.SECP256R1())
+                name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+                now = datetime.now(timezone.utc)
+                cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                        .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5))
+                        .not_valid_after(now + timedelta(days=1))
+                        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+                        .sign(key, hashes.SHA256()))
+                cert_bytes = cert.public_bytes(serialization.Encoding.PEM)
+                key_bytes = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+            except ImportError:
+                self._make_cert_with_openssl(cert_path, key_path)
+                with open(cert_path, "rb") as f:
+                    cert_bytes = f.read()
+                with open(key_path, "rb") as f:
+                    key_bytes = f.read()
+            type(self)._cached_cert_pem = (cert_bytes, key_bytes)
+        cert_bytes, key_bytes = type(self)._cached_cert_pem
         with open(cert_path, "wb") as f:
-            f.write(cert.public_bytes(serialization.Encoding.PEM))
+            f.write(cert_bytes)
         with open(key_path, "wb") as f:
-            f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            f.write(key_bytes)
         return cert_path, key_path
 
     def _with_https_env(self, **env):
@@ -1591,6 +1633,61 @@ class LocalE2ETests(unittest.TestCase):
                 rss.start_api_server(port=8081).close()
             self.assertEqual(opened[-1], ("0.0.0.0", 8081))
             self.assertFalse(any("그대로" in line for line in logs.output))  # HTTPS면 암호화 없음 경고를 내지 않음
+
+    def test_idle_connection_times_out_and_closes(self):
+        import socket, ssl
+        cert, key = self._make_cert()
+        self._with_https_env(SYNC_DASHBOARD_CERT_FILE=cert, SYNC_DASHBOARD_KEY_FILE=key)
+        generate_html_dashboard({"last_updated": "t", "tables": {}}, 30, self.dashboard_path, True)
+        with mock.patch.object(rss.DashboardAPIHandler, "timeout", 0.2):
+            port = self._serve().server_address[1]
+            idle = socket.create_connection(("127.0.0.1", port))
+            self.addCleanup(idle.close)
+            idle.settimeout(2)
+            self.assertEqual(idle.recv(1024), b"")
+            client = ssl.create_default_context(cafile=cert)
+            with urllib.request.urlopen(f"https://127.0.0.1:{port}/dashboard.html", context=client, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+
+    def test_api_key_repeated_failures_rate_limited_without_log_flood(self):
+        self._with_api_env(SYNC_DASHBOARD_API_KEY=self.TEST_API_KEY)
+        port = self._start_api()
+        for _ in range(6):
+            self.assertEqual(self._call(port, "/dashboard.html"), 401)
+        wrong = self._basic("wrong-key-wrong-key")
+        with self.assertLogs(level="WARNING") as logs:
+            for _ in range(5):
+                self.assertEqual(self._call(port, "/dashboard.html", headers=wrong), 401)
+        self.assertTrue(any("차단합니다" in line for line in logs.output))
+        self.assertFalse(any("wrong-key" in line for line in logs.output))
+        with self.assertNoLogs(level="WARNING"):
+            for _ in range(10):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/dashboard.html", headers=wrong)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    urllib.request.urlopen(req)
+                self.assertEqual(cm.exception.code, 429)
+                self.assertIn("Retry-After", cm.exception.headers)
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/dashboard.html", headers=self._basic(self.TEST_API_KEY))
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req)
+        self.assertEqual(cm.exception.code, 429)
+        future = time.monotonic() + 61
+        with mock.patch.object(rss.time, "monotonic", return_value=future):
+            self.assertEqual(self._call(port, "/dashboard.html", headers=self._basic(self.TEST_API_KEY)), 200)
+
+    def test_make_cert_falls_back_to_openssl_without_cryptography(self):
+        import ssl, sys
+        if not self._find_openssl():
+            self.skipTest("openssl 실행 파일이 없습니다.")
+        orig_cache = type(self)._cached_cert_pem
+        type(self)._cached_cert_pem = None
+        try:
+            with mock.patch.dict(sys.modules, {"cryptography": None, "cryptography.x509": None}):
+                cert, key = self._make_cert()
+        finally:
+            type(self)._cached_cert_pem = orig_cache
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=cert, keyfile=key)
 
     def test_dashboard_buttons_send_api_header(self):
         generate_html_dashboard({"last_updated": "t", "tables": {}}, 30, self.dashboard_path, True)

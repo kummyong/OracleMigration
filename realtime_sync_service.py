@@ -117,6 +117,9 @@ ALLOWED_API_HOSTS = {"127.0.0.1", "localhost"}
 # 다른 PC에서 대시보드를 쓰려면 SYNC_DASHBOARD_API_KEY(이 길이 이상)와 SYNC_DASHBOARD_BIND(예: 0.0.0.0)를 설정합니다.
 MIN_API_KEY_LENGTH = 16
 LOCAL_BIND_HOSTS = {"127.0.0.1", "localhost"}
+API_REQUEST_TIMEOUT_SECONDS = 10
+AUTH_FAILURE_LIMIT = 5
+AUTH_FAILURE_WINDOW_SECONDS = 60
 SKIP_SOURCE_VALIDATION = True # 소스 DB 설정 검증 생략 여부 (PK가 None인 테이블만 조회)
 # ------------------------ #
 
@@ -509,6 +512,9 @@ def build_dashboard_ssl_context():
 
 
 class DashboardAPIHandler(BaseHTTPRequestHandler):
+    timeout = API_REQUEST_TIMEOUT_SECONDS
+    _auth_lock = threading.Lock()
+
     def _send_json(self, status_code, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
@@ -616,10 +622,36 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"success": False, "message": "Not found"})
 
     def _reject_if_unauthorized(self):
-        """API 키가 설정돼 있으면 모든 요청에 기본 인증(비밀번호 칸에 API 키)을 요구합니다. 통과하지 못하면 401로 응답하고 True를 반환합니다."""
+        """API 키가 설정돼 있으면 모든 요청에 기본 인증(비밀번호 칸에 API 키)을 요구합니다. 통과하지 못하면 401/429로 응답하고 True를 반환합니다."""
         key = get_dashboard_api_key()
         if not key:
             return False
+        client_ip = self.client_address[0]
+        now = time.monotonic()
+        with self._auth_lock:
+            failures = getattr(self.server, "_auth_failures", None)
+            if failures is None:
+                failures = {}
+                setattr(self.server, "_auth_failures", failures)
+            # 만료된 IP 기록 정리(메모리 누수 방지)
+            expired = [
+                ip for ip, info in failures.items()
+                if now >= info["blocked_until"] and now - info["window_start"] >= AUTH_FAILURE_WINDOW_SECONDS
+            ]
+            for ip in expired:
+                del failures[ip]
+            entry = failures.get(client_ip)
+            if entry and now < entry["blocked_until"]:
+                retry_after = max(1, int(math.ceil(entry["blocked_until"] - now)))
+                body = json.dumps({"success": False, "message": "Too many failed attempts"}, ensure_ascii=False).encode("utf-8")
+                self.send_response(429)
+                self.send_header("Retry-After", str(retry_after))
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return True
+
         auth = self.headers.get("Authorization") or ""
         supplied = ""
         if auth[:6].lower() == "basic ":
@@ -629,9 +661,33 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
             except Exception:
                 supplied = ""
         if supplied and hmac.compare_digest(supplied.encode("utf-8"), key.encode("utf-8")):
+            with self._auth_lock:
+                failures = getattr(self.server, "_auth_failures", None)
+                if failures is not None:
+                    failures.pop(client_ip, None)
             return False
         if auth:
-            logging.warning(f"[API] API 키 인증에 실패한 요청을 거부했습니다: {self.client_address[0]} {self.command} {self.path!r}")
+            with self._auth_lock:
+                failures = getattr(self.server, "_auth_failures", None)
+                if failures is None:
+                    failures = {}
+                    setattr(self.server, "_auth_failures", failures)
+                entry = failures.get(client_ip)
+                if entry is None or now - entry["window_start"] >= AUTH_FAILURE_WINDOW_SECONDS:
+                    entry = {"count": 1, "window_start": now, "blocked_until": 0.0}
+                    failures[client_ip] = entry
+                else:
+                    entry["count"] += 1
+                count = entry["count"]
+                if count >= AUTH_FAILURE_LIMIT:
+                    entry["blocked_until"] = now + AUTH_FAILURE_WINDOW_SECONDS
+            if count >= AUTH_FAILURE_LIMIT:
+                logging.warning(
+                    f"[API] API 키 인증에 실패한 요청이 {count}회 반복되어 {AUTH_FAILURE_WINDOW_SECONDS}초 동안 차단합니다: "
+                    f"{client_ip} {self.command} {self.path!r}"
+                )
+            else:
+                logging.warning(f"[API] API 키 인증에 실패한 요청을 거부했습니다: {client_ip} {self.command} {self.path!r}")
         body = json.dumps({"success": False, "message": "API key required"}, ensure_ascii=False).encode("utf-8")
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="Sync Dashboard", charset="UTF-8"')
