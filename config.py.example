@@ -22,6 +22,10 @@ TARGET_DB_CONFIG = {
     'dsn': os.getenv('TARGET_DB_DSN', 'localhost:1522/XE'),
 }
 
+# Thick 모드에 쓸 Oracle Instant Client 폴더 (예: r'C:\oracle\instantclient_19_28'). 비워 두면 Thin 모드입니다.
+# 12.1보다 오래된 DB처럼 Thin 모드로 접속할 수 없을 때만 설정하세요.
+ORACLE_CLIENT_LIB_DIR = os.getenv('ORACLE_CLIENT_LIB_DIR', '')
+
 # 선택적 장애 알림 Webhook URL
 ALERT_WEBHOOK_URL = os.getenv('SYNC_ALERT_WEBHOOK_URL', '')
 
